@@ -131,7 +131,7 @@ function openMcpDocs() {
                     请求时清除缓存
                   </div>
                   <div class="mt-1.5 text-[13px] leading-5 text-black/50 dark:text-white/55">
-                    调试资源时自动清理一周内的 HTTP 缓存，避免命中旧文件。
+                    请求命中规则时自动清理一周内的 HTTP 缓存，避免命中旧文件；不影响没有命中规则的网站。
                   </div>
                 </div>
                 <a-switch

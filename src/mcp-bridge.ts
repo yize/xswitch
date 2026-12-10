@@ -11,6 +11,17 @@ import {
 } from "./chrome-storage";
 import { JSONC2JSON, JSON_Parse } from "./utils";
 import { DEFAULT_DATA, MCP_BACKUPS_STORAGE_KEY } from "./constants";
+import {
+  DEFAULT_DEV_ENTRY,
+  DEFAULT_DEV_STYLES,
+  normalizeDevMapping,
+  type DevMapping,
+} from "./dev-mapping";
+import {
+  normalizeHeaderRule,
+  resolvePageHosts,
+} from "./declarative-net-request";
+import { getLastRuleApplyResult, requestRuleApply } from "./rule-status";
 
 const NATIVE_HOST_NAME = "com.xswitch.mcp";
 const RECONNECT_DELAY_MS = 5_000;
@@ -28,9 +39,18 @@ interface NativeRequest {
   params?: unknown;
 }
 
+interface HeaderRule {
+  match: string;
+  request?: Record<string, string | null>;
+  response?: Record<string, string | null>;
+}
+
 interface RuleConfig {
   proxy: Array<[string, string]>;
   cors: string[];
+  dev: DevMapping[];
+  headers: HeaderRule[];
+  pages: string[];
 }
 
 interface McpBackup {
@@ -188,13 +208,19 @@ function parseRuleConfig(jsonc: string): RuleConfig {
   const cors = value.cors ?? [];
   assertProxy(proxy);
   assertCors(cors);
-  return { proxy, cors };
+  return {
+    proxy,
+    cors,
+    dev: cleanDevMappings(value.dev ?? []),
+    headers: cleanHeaderRules(value.headers ?? []),
+    pages: cleanPages(value.pages ?? []),
+  };
 }
 
 function updateJsoncArray(
   jsonc: string,
-  property: "proxy" | "cors",
-  value: Array<[string, string]> | string[]
+  property: "proxy" | "cors" | "dev" | "headers" | "pages",
+  value: Array<[string, string]> | string[] | DevMapping[] | HeaderRule[]
 ): string {
   const parsed = parse(jsonc, [], { allowTrailingComma: true }) as
     | Record<string, unknown>
@@ -264,6 +290,67 @@ function assertCors(value: unknown): asserts value is string[] {
   }
 }
 
+/**
+ * 校验 dev 映射并整理成写入规则文本的最小形态（只保留用户显式给出的可选项）。
+ */
+function cleanDevMappings(value: unknown): DevMapping[] {
+  if (!Array.isArray(value)) {
+    throw new Error("dev 必须是由 { page, server } 对象组成的数组");
+  }
+  return value.map((item) => {
+    const normalized = normalizeDevMapping(item);
+    const mapping: DevMapping = {
+      page: normalized.page,
+      server: normalized.server,
+    };
+    if (normalized.entry !== DEFAULT_DEV_ENTRY) mapping.entry = normalized.entry;
+    if (normalized.styles !== DEFAULT_DEV_STYLES) {
+      mapping.styles = normalized.styles;
+    }
+    return mapping;
+  });
+}
+
+/**
+ * 校验请求头规则，并只保留用户实际设置的部分。
+ */
+function cleanHeaderRules(value: unknown): HeaderRule[] {
+  if (!Array.isArray(value)) {
+    throw new Error("headers 必须是由 { match, request, response } 对象组成的数组");
+  }
+  return value.map((item) => {
+    const normalized = normalizeHeaderRule(item);
+    const toMap = (operations: typeof normalized.request) =>
+      Object.fromEntries(
+        operations.map((operation) => [
+          operation.header,
+          operation.operation === "set" ? operation.value : null,
+        ])
+      );
+    const rule: HeaderRule = { match: normalized.match };
+    if (normalized.request.length > 0) rule.request = toMap(normalized.request);
+    if (normalized.response.length > 0) {
+      rule.response = toMap(normalized.response);
+    }
+    return rule;
+  });
+}
+
+/**
+ * 校验 pages：每一项都必须能解析出域名，否则直接报错而不是悄悄丢弃。
+ */
+function cleanPages(value: unknown): string[] {
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+    throw new Error("pages 必须是域名字符串数组");
+  }
+  value.forEach((item) => {
+    if (resolvePageHosts([item])?.length !== 1) {
+      throw new Error(`pages 里的域名不合法: ${item}`);
+    }
+  });
+  return value as string[];
+}
+
 function nextGroupId(snapshot: RuleExport): string {
   let candidate = Date.now();
   const ids = new Set(snapshot.items.map((item) => item.id));
@@ -285,6 +372,7 @@ async function getState() {
       cors_enabled: options.corsEnabled !== Enabled.NO,
       mcp_enabled: options.mcpEnabled !== Enabled.NO,
     },
+    rule_status: describeRuleStatus(getLastRuleApplyResult()),
     groups: snapshot.items.map((item) => {
       const rawJsonc = snapshot.rules[item.id] || "{}";
       try {
@@ -297,6 +385,20 @@ async function getState() {
         };
       }
     }),
+  };
+}
+
+/**
+ * 把规则生效结果整理成给 MCP 客户端看的结构。
+ * applied 为 null 表示当前环境无法确认（例如规则引擎尚未初始化）。
+ */
+function describeRuleStatus(result: ReturnType<typeof getLastRuleApplyResult>) {
+  if (!result) return { applied: null };
+  return {
+    applied: result.ok,
+    active_browser_rules: result.ruleCount,
+    skipped_rules: result.skipped,
+    ...(result.error ? { error: result.error } : {}),
   };
 }
 
@@ -327,25 +429,42 @@ async function upsertRuleGroup(params: unknown) {
   }
   if (params.proxy !== undefined) assertProxy(params.proxy);
   if (params.cors !== undefined) assertCors(params.cors);
+  const next = {
+    proxy: params.proxy as RuleConfig["proxy"] | undefined,
+    cors: params.cors as RuleConfig["cors"] | undefined,
+    dev: params.dev !== undefined ? cleanDevMappings(params.dev) : undefined,
+    headers:
+      params.headers !== undefined
+        ? cleanHeaderRules(params.headers)
+        : undefined,
+    pages: params.pages !== undefined ? cleanPages(params.pages) : undefined,
+  };
+  const fields = ["proxy", "cors", "dev", "headers", "pages"] as const;
 
   let config: RuleConfig | undefined;
-  const changesRules = params.proxy !== undefined || params.cors !== undefined;
+  const changesRules = fields.some((field) => next[field] !== undefined);
   if (!existing || changesRules) {
-    const currentConfig =
-      existing && (params.proxy === undefined || params.cors === undefined)
+    const currentConfig: RuleConfig =
+      existing && fields.some((field) => next[field] === undefined)
         ? parseRuleConfig(snapshot.rules[id] || "{}")
-        : { proxy: [], cors: [] };
+        : { proxy: [], cors: [], dev: [], headers: [], pages: [] };
     config = {
-      proxy: params.proxy ?? currentConfig.proxy,
-      cors: params.cors ?? currentConfig.cors,
+      proxy: next.proxy ?? currentConfig.proxy,
+      cors: next.cors ?? currentConfig.cors,
+      dev: next.dev ?? currentConfig.dev,
+      headers: next.headers ?? currentConfig.headers,
+      pages: next.pages ?? currentConfig.pages,
     };
     let jsonc = existing ? snapshot.rules[id] || "{}\n" : DEFAULT_DATA;
-    if (!existing || params.proxy !== undefined) {
+    if (!existing || next.proxy !== undefined) {
       jsonc = updateJsoncArray(jsonc, "proxy", config.proxy);
     }
-    if (params.cors !== undefined && (existing || config.cors.length > 0)) {
-      jsonc = updateJsoncArray(jsonc, "cors", config.cors);
-    }
+    // 其余字段只在调用方显式给出时写入；新建分组时空数组不落盘，保持规则文本简洁
+    (["cors", "dev", "headers", "pages"] as const).forEach((field) => {
+      if (next[field] !== undefined && (existing || config![field].length > 0)) {
+        jsonc = updateJsoncArray(jsonc, field, config![field]);
+      }
+    });
     snapshot.rules[id] = jsonc;
   } else {
     try {
@@ -369,6 +488,49 @@ async function upsertRuleGroup(params: unknown) {
   }
   await importRules(snapshot, "overwrite");
   return { group: config ? { ...item, config } : item };
+}
+
+/**
+ * 意图级操作：把一个线上页面映射到本地 dev server。
+ * 每个页面 origin 对应一个专用分组，重复调用即更新；enabled=false 时停用但保留配置。
+ */
+async function mapDevServer(params: unknown) {
+  assertObject(params);
+  if (params.enabled !== undefined && typeof params.enabled !== "boolean") {
+    throw new Error("enabled 必须是布尔值");
+  }
+  const [mapping] = cleanDevMappings([params]);
+  const normalized = normalizeDevMapping(mapping);
+  const enabled = (params.enabled as boolean | undefined) ?? true;
+  const name = `Dev: ${normalized.pageOrigin}`;
+  const snapshot = await exportRules();
+  const existing = snapshot.items.find((item) => item.name === name);
+
+  const { group } = await upsertRuleGroup({
+    ...(existing ? { group_id: existing.id } : {}),
+    name,
+    active: enabled,
+    dev: [mapping],
+  });
+
+  return {
+    group,
+    mapping: {
+      page: normalized.page,
+      server: normalized.server,
+      entry: normalized.entry,
+      styles: normalized.styles,
+      enabled,
+    },
+    verify: enabled
+      ? [
+          `重新加载 ${normalized.page} 下的页面；页面内 window.__xswitch_dev__.status 为 "ready" 表示已在运行本地代码，为 "error" 时 window.__xswitch_dev__.error 给出原因。`,
+          `dev server 必须已在 ${normalized.server} 运行。`,
+          "线上页面首次访问本地地址时，Chrome 可能弹出「本地网络访问」授权，需要用户允许一次。",
+          "如果线上入口脚本或样式表不在 assets 目录下，用 entry / styles 传入路径正则。",
+        ]
+      : ["映射已停用，重新加载页面即恢复线上代码。"],
+  };
 }
 
 async function deleteRuleGroup(params: unknown) {
@@ -475,6 +637,10 @@ async function handleRequest(request: NativeRequest): Promise<unknown> {
       return serializeMutation("upsert_rule_group", () =>
         upsertRuleGroup(request.params)
       );
+    case "map_dev_server":
+      return serializeMutation("map_dev_server", () =>
+        mapDevServer(request.params)
+      );
     case "delete_rule_group":
       return serializeMutation("delete_rule_group", () =>
         deleteRuleGroup(request.params)
@@ -502,15 +668,23 @@ async function runProtectedMutation(
   try {
     const value = await operation();
     await validateStoredRules();
+    // 存储写入成功不代表规则生效：立即让规则引擎重新应用并拿到真实结果。
+    // 整批失败时按写入失败处理（走下面的自动回滚），个别规则被跳过则如实返回。
+    const applied = await requestRuleApply();
+    if (applied && !applied.ok) {
+      throw new Error(`规则未能生效: ${applied.error || "未知错误"}`);
+    }
     await updateBackupStatus(backup.id, "committed");
+    const rule_status = describeRuleStatus(applied);
     if (value && typeof value === "object" && !Array.isArray(value)) {
       return {
         ...(value as Record<string, unknown>),
+        rule_status,
         backup_id: backup.id,
         rollback_available: true,
       };
     }
-    return { value, backup_id: backup.id, rollback_available: true };
+    return { value, rule_status, backup_id: backup.id, rollback_available: true };
   } catch (error) {
     const originalMessage = error instanceof Error ? error.message : String(error);
     try {

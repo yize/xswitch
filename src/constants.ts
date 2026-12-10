@@ -81,6 +81,14 @@ export const RULE_COMPLETION = `[
   "\${1:to}",
 ],`;
 
+export const DEV = 'dev';
+export const DEV_COMPLETION = `"dev": [
+  {
+    "page": "\${1:https://app.example.com}",
+    "server": "\${2:http://localhost:5173/}"
+  }
+],`;
+
 export const DEFAULT_DATA = `{
   // Use IntelliSense to learn about possible links.
   // Type \`rule\` to quick insert rule.

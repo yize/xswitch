@@ -28,6 +28,11 @@ For automation, `XSWITCH_MCP_USER_DATA_DIR` provides the same setting.
 and takes precedence over both the CLI option and the user data directory
 environment variable.
 
+`map_xswitch_dev_server` makes a deployed page load its front-end code from a
+local dev server, so edits appear on the real origin with hot reload and without
+deploying. Write responses include `rule_status`, which reports whether the
+browser accepted the rules and which ones were skipped and why.
+
 Every write creates a local snapshot in the XSwitch extension first. Failed writes
 are rolled back automatically, and MCP clients can list or restore the 10 most
 recent snapshots with `list_xswitch_backups` and `restore_xswitch_backup`.

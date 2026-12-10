@@ -241,3 +241,192 @@ describe("MCP bridge rollback safety", () => {
     });
   });
 });
+
+describe("MCP dev-server mapping", () => {
+  it("creates one group per page origin and updates it on repeat calls", async () => {
+    const bridge = await createBridge();
+    const first = await bridge.send("map_dev_server", {
+      page: "https://app.example.com/dashboard",
+      server: "http://localhost:5173",
+    });
+
+    expect(first?.error).toBeUndefined();
+    expect(first?.result).toMatchObject({
+      group: { name: "Dev: https://app.example.com", active: true },
+      mapping: {
+        page: "https://app.example.com",
+        server: "http://localhost:5173/",
+        enabled: true,
+      },
+      rollback_available: true,
+    });
+    const created = bridge.getRules().items.find((item) => item.id !== "0");
+    if (!created) throw new Error("Expected a dev mapping group");
+    expect(
+      parse(bridge.getRules().rules[created.id], [], { allowTrailingComma: true })
+    ).toMatchObject({
+      proxy: [],
+      dev: [{ page: "https://app.example.com", server: "http://localhost:5173/" }],
+    });
+
+    await bridge.send("map_dev_server", {
+      page: "https://app.example.com",
+      server: "http://localhost:4000/base",
+      entry: "/static/index-.*\\.js",
+      enabled: false,
+    });
+
+    const rules = bridge.getRules();
+    expect(rules.items).toHaveLength(2);
+    expect(rules.items.find((item) => item.id === created.id)?.active).toBe(false);
+    expect(
+      parse(rules.rules[created.id], [], { allowTrailingComma: true }).dev
+    ).toEqual([
+      {
+        page: "https://app.example.com",
+        server: "http://localhost:4000/base/",
+        entry: "/static/index-.*\\.js",
+      },
+    ]);
+  });
+
+  it("rejects an invalid mapping without touching stored rules", async () => {
+    const bridge = await createBridge();
+    const response = await bridge.send("map_dev_server", {
+      page: "https://app.example.com",
+      server: "localhost:5173",
+    });
+
+    expect(response?.error).toContain("dev.server");
+    expect(bridge.getRules()).toEqual(bridge.originalRules);
+  });
+
+  it("exposes dev mappings through get_state and upsert_rule_group", async () => {
+    const bridge = await createBridge();
+    await bridge.send("upsert_rule_group", {
+      group_id: "0",
+      dev: [{ page: "https://a.example", server: "http://127.0.0.1:3000/" }],
+    });
+
+    const state = await bridge.send("get_state");
+    expect(state?.result).toMatchObject({
+      groups: [
+        {
+          id: "0",
+          config: {
+            dev: [{ page: "https://a.example", server: "http://127.0.0.1:3000/" }],
+          },
+        },
+      ],
+    });
+  });
+});
+
+describe("MCP rule status", () => {
+  it("reports whether the browser accepted the rules and which were skipped", async () => {
+    const bridge = await createBridge();
+    const { registerRuleApplier } = await import("../src/rule-status");
+    registerRuleApplier(async () => ({
+      ok: true,
+      ruleCount: 1,
+      skipped: [
+        { kind: "proxy", index: 1, pattern: "a(?!b)", reason: "unsupported" },
+      ],
+    }));
+
+    const response = await bridge.send("upsert_rule_group", {
+      name: "Diagnosed",
+      active: true,
+      proxy: [
+        ["https://example.invalid/a.js", "http://127.0.0.1:3000/a.js"],
+        ["a(?!b)", "c"],
+      ],
+    });
+
+    expect(response?.result).toMatchObject({
+      rule_status: {
+        applied: true,
+        active_browser_rules: 1,
+        skipped_rules: [{ kind: "proxy", index: 1, pattern: "a(?!b)" }],
+      },
+    });
+  });
+
+  it("rolls the write back when the browser rejects the whole rule set", async () => {
+    const bridge = await createBridge();
+    const { registerRuleApplier } = await import("../src/rule-status");
+    let calls = 0;
+    registerRuleApplier(async () => {
+      calls += 1;
+      return { ok: false, ruleCount: 0, skipped: [], error: "quota exceeded" };
+    });
+
+    const response = await bridge.send("upsert_rule_group", {
+      name: "Rejected",
+      active: true,
+      proxy: [["https://example.invalid/a.js", "http://127.0.0.1:3000/a.js"]],
+    });
+
+    expect(calls).toBe(1);
+    expect(response?.error).toContain("规则未能生效: quota exceeded");
+    expect(response?.error).toContain("已自动回滚");
+    expect(bridge.getRules()).toEqual(bridge.originalRules);
+  });
+
+  it("returns applied: null when the rule engine is not available", async () => {
+    const bridge = await createBridge();
+    const response = await bridge.send("set_extension_enabled", { enabled: false });
+    expect(response?.result).toMatchObject({ rule_status: { applied: null } });
+  });
+});
+
+describe("MCP headers and page scoping", () => {
+  it("stores header rules and page scope, and preserves them on partial updates", async () => {
+    const bridge = await createBridge();
+    const created = await bridge.send("upsert_rule_group", {
+      name: "Local API",
+      active: true,
+      proxy: [["https://api.example.com/", "http://127.0.0.1:4000/"]],
+      headers: [
+        { match: "127.0.0.1:4000", request: { Authorization: "Bearer abc" } },
+      ],
+      pages: ["app.example.com"],
+    });
+    expect(created?.error).toBeUndefined();
+    const group = bridge.getRules().items.find((item) => item.id !== "0");
+    if (!group) throw new Error("Expected a created rule group");
+
+    await bridge.send("upsert_rule_group", { group_id: group.id, cors: ["127.0.0.1:4000"] });
+
+    expect(
+      parse(bridge.getRules().rules[group.id], [], { allowTrailingComma: true })
+    ).toMatchObject({
+      proxy: [["https://api.example.com/", "http://127.0.0.1:4000/"]],
+      cors: ["127.0.0.1:4000"],
+      headers: [
+        { match: "127.0.0.1:4000", request: { Authorization: "Bearer abc" } },
+      ],
+      pages: ["app.example.com"],
+    });
+    const state = await bridge.send("get_state");
+    expect(
+      (state?.result as any).groups.find((item: any) => item.id === group.id).config
+    ).toMatchObject({ pages: ["app.example.com"], headers: [{ match: "127.0.0.1:4000" }] });
+  });
+
+  it("rejects invalid headers and pages without writing", async () => {
+    const bridge = await createBridge();
+    const badHeaders = await bridge.send("upsert_rule_group", {
+      group_id: "0",
+      headers: [{ match: "a.com" }],
+    });
+    expect(badHeaders?.error).toContain("至少");
+    const badPages = await bridge.send("upsert_rule_group", {
+      group_id: "0",
+      pages: ["not a domain"],
+    });
+    expect(badPages?.error).toContain("pages");
+    expect(bridge.getRules()).toEqual(bridge.originalRules);
+  });
+});
+

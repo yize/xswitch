@@ -17,10 +17,17 @@ import {
 import { BadgeText, Enabled, IconBackgroundColor } from "./enums";
 import { ChromeStorageManager, getChecked } from "./chrome-storage";
 import {
+  createRequestMatcher,
   updateDeclarativeNetRequestRules,
   isDeclarativeNetRequestAvailable,
+  type GroupConfig,
 } from "./declarative-net-request";
 import { setMcpBridgeEnabled } from "./mcp-bridge";
+import {
+  getLastRuleApplyResult,
+  registerRuleApplier,
+  type RuleApplyResult,
+} from "./rule-status";
 
 const csmInstance = new ChromeStorageManager({
   useChromeStorageSyncFn: USE_CHROME_STORAGE_SYNC_FN,
@@ -40,16 +47,14 @@ let conf: StorageJSON = {
     [CORS_STORAGE]: [],
   },
 };
-// 当前生效的合并配置，仅用于计算 badge 数量
-let activeConfig: IActiveConfig = {
-  [PROXY_STORAGE_KEY]: [],
-  [CORS_STORAGE]: [],
-};
+// 当前生效的规则分组（默认分组 + 所有已启用分组）
+let activeGroups: GroupConfig[] = [];
+// 判断一个请求是否会被当前规则处理，用于按需清缓存
+let matchesActiveRule: (url: string) => boolean = () => false;
 
-interface IActiveConfig {
-  [PROXY_STORAGE_KEY]?: any[];
-  [CORS_STORAGE]?: string[];
-}
+const DEV_STORAGE_KEY = "dev";
+const HEADERS_STORAGE_KEY = "headers";
+const PAGES_STORAGE_KEY = "pages";
 
 interface SingleConfig {
   [PROXY_STORAGE_KEY]: Array<[]>;
@@ -65,50 +70,88 @@ function isEnabled(): boolean {
   return switchState !== Enabled.NO;
 }
 
-function getActiveConfig(config: StorageJSON): IActiveConfig {
-  const activeKeys = [...jsonActiveKeys];
-  const json = config["0"];
-  activeKeys.forEach((key: string) => {
-    if (config[key] && key !== "0") {
-      if (config[key][PROXY_STORAGE_KEY]) {
-        if (!json[PROXY_STORAGE_KEY]) {
-          json[PROXY_STORAGE_KEY] = [];
-        }
-        json[PROXY_STORAGE_KEY] = [
-          ...json[PROXY_STORAGE_KEY],
-          ...config[key][PROXY_STORAGE_KEY],
-        ];
-      }
-
-      if (config[key][CORS_STORAGE]) {
-        if (!json[CORS_STORAGE]) {
-          json[CORS_STORAGE] = [];
-        }
-        json[CORS_STORAGE] = [
-          ...json[CORS_STORAGE],
-          ...config[key][CORS_STORAGE],
-        ];
-      }
-    }
+/**
+ * 取出默认分组与所有已启用分组的配置。每个分组保持独立，
+ * 这样分组级的 pages 限定和"哪条规则没生效"的定位都能对应回分组。
+ */
+function getActiveGroups(config: StorageJSON): GroupConfig[] {
+  const keys = ["0", ...jsonActiveKeys.filter((key) => key !== "0")];
+  const groups: GroupConfig[] = [];
+  keys.forEach((key: string) => {
+    const group = config?.[key];
+    if (!group || typeof group !== "object") return;
+    groups.push({
+      id: key,
+      proxy: Array.isArray(group[PROXY_STORAGE_KEY])
+        ? group[PROXY_STORAGE_KEY]
+        : [],
+      cors: Array.isArray(group[CORS_STORAGE]) ? group[CORS_STORAGE] : [],
+      dev: Array.isArray(group[DEV_STORAGE_KEY]) ? group[DEV_STORAGE_KEY] : [],
+      headers: Array.isArray(group[HEADERS_STORAGE_KEY])
+        ? group[HEADERS_STORAGE_KEY]
+        : [],
+      pages: group[PAGES_STORAGE_KEY],
+    });
   });
-  return json;
+  return groups;
+}
+
+function setActiveGroups(groups: GroupConfig[]): void {
+  activeGroups = groups;
+  matchesActiveRule = createRequestMatcher(groups);
 }
 
 /**
  * 应用规则并根据结果刷新错误状态。
  */
-async function applyRules(): Promise<void> {
+async function applyRules(): Promise<RuleApplyResult | null> {
   if (!isDeclarativeNetRequestAvailable()) {
-    return;
+    return null;
   }
-  const success = await updateDeclarativeNetRequestRules(
-    activeConfig,
+  const result = await updateDeclarativeNetRequestRules(
+    activeGroups,
     !isEnabled(),
     corsEnabled
   );
-  parseError = !success;
+  parseError = !result.ok;
   setIcon();
+  return result;
 }
+
+/**
+ * 从存储重新读取全部相关状态后应用规则。
+ * 供 MCP 桥接在写入后同步确认"规则是否真的生效"。
+ */
+async function reloadAndApplyRules(): Promise<RuleApplyResult> {
+  const result = await csmInstance.get({
+    [JSON_CONFIG]: {
+      0: {
+        [PROXY_STORAGE_KEY]: [],
+        [CORS_STORAGE]: [],
+      },
+    },
+    [ACTIVE_KEYS]: ["0"],
+    [DISABLED]: Enabled.YES,
+    [CORS_ENABLED_STORAGE_KEY]: Enabled.YES,
+  });
+  jsonActiveKeys = result[ACTIVE_KEYS] || ["0"];
+  switchState = result[DISABLED];
+  corsEnabled = result[CORS_ENABLED_STORAGE_KEY] === Enabled.YES;
+  if (result[JSON_CONFIG]) {
+    conf = result[JSON_CONFIG];
+    setActiveGroups(getActiveGroups(conf));
+  }
+  return (
+    (await applyRules()) ?? {
+      ok: false,
+      ruleCount: 0,
+      skipped: [],
+      error: "declarativeNetRequest 不可用",
+    }
+  );
+}
+
+registerRuleApplier(reloadAndApplyRules);
 
 // 初始化：读取配置并计算生效配置
 csmInstance.get(
@@ -125,12 +168,9 @@ csmInstance.get(
     jsonActiveKeys = result[ACTIVE_KEYS] || ["0"];
     if (result && result[JSON_CONFIG]) {
       conf = result[JSON_CONFIG];
-      activeConfig = getActiveConfig(conf);
+      setActiveGroups(getActiveGroups(conf));
     } else {
-      activeConfig = {
-        [PROXY_STORAGE_KEY]: [],
-        [CORS_STORAGE]: [],
-      };
+      setActiveGroups([]);
       parseError = false;
     }
   }
@@ -184,7 +224,7 @@ chrome.storage.onChanged.addListener((changes) => {
     (result: any) => {
       if (result && result[JSON_CONFIG]) {
         conf = result[JSON_CONFIG];
-        activeConfig = getActiveConfig(conf);
+        setActiveGroups(getActiveGroups(conf));
       }
       applyRules();
     }
@@ -211,7 +251,7 @@ csmInstance.get(
   async (result: any) => {
     if (result && result[JSON_CONFIG]) {
       conf = result[JSON_CONFIG];
-      activeConfig = getActiveConfig(conf);
+      setActiveGroups(getActiveGroups(conf));
     }
     switchState = (await getChecked()) as Enabled;
     applyRules();
@@ -242,6 +282,27 @@ function setActionIcon(enabled: boolean): void {
   }
 }
 
+/** 图标角标上显示的规则数：转发规则 + 请求头规则 + dev 映射 */
+function countActiveRules(): number {
+  return activeGroups.reduce(
+    (total, group) =>
+      total +
+      (group.proxy?.length || 0) +
+      (group.headers?.length || 0) +
+      (group.dev?.length || 0),
+    0
+  );
+}
+
+function setActionTitle(title: string): void {
+  const action = (chrome as any).action || (chrome as any).browserAction;
+  try {
+    action.setTitle({ title });
+  } catch {
+    // 忽略设置标题失败
+  }
+}
+
 function setIcon(): void {
   const enabled = isEnabled();
   // 开启时蓝色图标，关闭时灰色图标
@@ -249,16 +310,25 @@ function setIcon(): void {
 
   if (parseError) {
     setBadgeAndBackgroundColor(BadgeText.ERROR, IconBackgroundColor.ERROR);
+    setActionTitle("XSwitch：规则未能生效，请打开面板查看原因");
     return;
   }
 
   if (enabled) {
+    // 有规则被跳过时用警示色，悬停标题说明数量，面板里能看到具体原因
+    const skippedCount = getLastRuleApplyResult()?.skipped.length || 0;
     setBadgeAndBackgroundColor(
-      activeConfig?.[PROXY_STORAGE_KEY]?.length || 0,
-      IconBackgroundColor.ON
+      countActiveRules(),
+      skippedCount > 0 ? IconBackgroundColor.ERROR : IconBackgroundColor.ON
+    );
+    setActionTitle(
+      skippedCount > 0
+        ? `XSwitch：有 ${skippedCount} 条规则未生效，请打开面板查看原因`
+        : "XSwitch"
     );
   } else {
     setBadgeAndBackgroundColor(BadgeText.OFF, IconBackgroundColor.OFF);
+    setActionTitle("XSwitch（已关闭）");
   }
 }
 
@@ -283,12 +353,18 @@ function recordUrl(url: string): void {
   }
 }
 
-// 与 V2 行为一致：总开关开启且「启用清除缓存」打开时，随请求触发
-// 清除一周内的 HTTP 缓存；clearRunning 防止上一次清除未结束时并发重入。
+// 「启用清除缓存」打开时，只在请求命中了当前规则时才清缓存，保证被转发的资源
+// 不被旧缓存顶替。此前对所有网站的每个请求都清，会让全部站点失去缓存并占用 CPU。
+// clearRunning 防止并发重入，最小间隔避免同一页面的一批请求反复触发。
+const CLEAR_CACHE_MIN_INTERVAL = 1000;
+let lastClearCacheAt = 0;
+
 function clearCache(): void {
-  if (clearRunning) {
+  const now = Date.now();
+  if (clearRunning || now - lastClearCacheAt < CLEAR_CACHE_MIN_INTERVAL) {
     return;
   }
+  lastClearCacheAt = now;
   clearRunning = true;
   const oneWeekAgo = Date.now() - MILLISECONDS_PER_WEEK;
   chrome.browsingData.removeCache({ since: oneWeekAgo }, () => {
@@ -302,7 +378,11 @@ try {
     webRequest.onBeforeRequest.addListener(
       (details: { url: string }) => {
         recordUrl(details.url);
-        if (isEnabled() && clearCacheEnabled) {
+        if (
+          isEnabled() &&
+          clearCacheEnabled &&
+          matchesActiveRule(details.url)
+        ) {
           clearCache();
         }
       },
@@ -316,6 +396,9 @@ try {
 chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   if (request && request.action === "getUrls") {
     sendResponse({ urls: recentUrls.slice() });
+  }
+  if (request && request.action === "getRuleStatus") {
+    sendResponse({ status: getLastRuleApplyResult() });
   }
   return true;
 });

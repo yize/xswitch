@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount, ref, watch, h } from "vue";
+import { computed, onMounted, onBeforeUnmount, ref, watch, h } from "vue";
 import { message, Modal, notification, Button } from "ant-design-vue";
 import {
   DeleteOutlined,
@@ -10,6 +10,8 @@ import {
   EditTwoTone,
   BulbTwoTone,
   SnippetsTwoTone,
+  HighlightTwoTone,
+  WarningTwoTone,
 } from "@ant-design/icons-vue";
 import monaco from "@/monaco-env";
 import { useTheme } from "@/use-theme";
@@ -22,6 +24,8 @@ import {
   PLATFORM_MAC,
   RULE,
   RULE_COMPLETION,
+  DEV,
+  DEV_COMPLETION,
   POPUP_HTML_PATH,
   HELP_URL,
   DEFAULT_DUP_DATA,
@@ -51,7 +55,35 @@ interface RuleItem {
   active: boolean;
 }
 
+interface RuleProblem {
+  kind: "proxy" | "cors" | "dev" | "headers" | "pages";
+  group?: string;
+  index: number;
+  pattern?: string;
+  reason: string;
+}
+
+interface RuleStatus {
+  ok: boolean;
+  ruleCount: number;
+  skipped: RuleProblem[];
+  error?: string;
+}
+
+const RULE_KIND_LABEL: Record<RuleProblem["kind"], string> = {
+  proxy: "转发规则",
+  cors: "CORS 规则",
+  dev: "dev 映射",
+  headers: "请求头规则",
+  pages: "pages",
+};
+
 const checked = ref(true);
+// 正在重命名的分组 id 及输入框内容
+const renamingId = ref("");
+const renameValue = ref("");
+// 后台最近一次应用规则的结果，用于提示哪些规则没有生效
+const ruleStatus = ref<RuleStatus | null>(null);
 const dragoverKey = ref("");
 const editKeyForUI = ref("0");
 const newItem = ref("");
@@ -120,6 +152,15 @@ function registerCompletion() {
               monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
             range,
           },
+          {
+            label: DEV,
+            kind: monaco.languages.CompletionItemKind.Method,
+            detail: "把线上页面映射到本地 dev server",
+            insertText: DEV_COMPLETION,
+            insertTextRules:
+              monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+            range,
+          },
         ];
 
         // getUrls 是异步消息，返回 Promise 让补全真正拿到历史 URL
@@ -151,6 +192,71 @@ function registerCompletion() {
       },
     }
   );
+}
+
+const ruleProblems = computed<string[]>(() => {
+  const status = ruleStatus.value;
+  if (!status) return [];
+  if (!status.ok) {
+    return [`全部规则未能生效：${status.error || "未知错误"}`];
+  }
+  return status.skipped.map((problem) => {
+    const group = items.value.find((item) => item.id === problem.group);
+    const where = group ? `「${group.name}」` : "";
+    const label = RULE_KIND_LABEL[problem.kind] || problem.kind;
+    const position = problem.kind === "pages" ? "" : `第 ${problem.index + 1} 条`;
+    const pattern = problem.pattern ? `（${problem.pattern}）` : "";
+    return `${where}${position}${label}${pattern}：${problem.reason}`;
+  });
+});
+
+let ruleStatusTimer: ReturnType<typeof setTimeout> | undefined;
+
+function refreshRuleStatus() {
+  try {
+    chrome.runtime.sendMessage(
+      { action: "getRuleStatus" },
+      (response: { status?: RuleStatus | null }) => {
+        void chrome.runtime.lastError;
+        ruleStatus.value = response?.status ?? null;
+      }
+    );
+  } catch {
+    ruleStatus.value = null;
+  }
+}
+
+// 规则保存后后台会异步重新应用，稍等片刻再取结果
+function scheduleRuleStatusRefresh() {
+  if (ruleStatusTimer) clearTimeout(ruleStatusTimer);
+  ruleStatusTimer = setTimeout(refreshRuleStatus, 400);
+}
+
+function handleFormat() {
+  editor?.getAction(FORMAT_DOCUMENT_CMD)?.run();
+}
+
+function startRename(item: RuleItem) {
+  renamingId.value = item.id;
+  renameValue.value = item.name;
+}
+
+function cancelRename() {
+  renamingId.value = "";
+}
+
+function commitRename() {
+  const id = renamingId.value;
+  if (!id) return;
+  renamingId.value = "";
+  const name = renameValue.value.trim();
+  const current = items.value.find((item) => item.id === id);
+  if (!name || !current || current.name === name) return;
+  const newItems = items.value.map((item) =>
+    item.id === id ? { ...item, name } : item
+  );
+  items.value = newItems;
+  setConfigItems(newItems);
 }
 
 function setEditorValue(value: string) {
@@ -433,10 +539,14 @@ onMounted(async () => {
   }
 
   document.addEventListener(KEY_DOWN, preventSave, false);
+  chrome.storage.onChanged.addListener(scheduleRuleStatusRefresh);
+  refreshRuleStatus();
 });
 
 onBeforeUnmount(() => {
   document.removeEventListener(KEY_DOWN, preventSave, false);
+  chrome.storage.onChanged.removeListener(scheduleRuleStatusRefresh);
+  if (ruleStatusTimer) clearTimeout(ruleStatusTimer);
   completionProvider?.dispose();
   editor?.dispose();
 });
@@ -459,7 +569,7 @@ onBeforeUnmount(() => {
             v-for="(item, idx) in items"
             :id="item.id"
             :key="item.id"
-            draggable="true"
+            :draggable="item.id !== renamingId"
             class="group flex items-center gap-[6px] mx-2 my-0.5 px-3 leading-[40px] rounded-lg cursor-pointer transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
             :class="[
               item.id === editKeyForUI
@@ -480,7 +590,23 @@ onBeforeUnmount(() => {
               @change="handleSetActive(idx)"
               @click.stop
             />
-            <span class="flex-1 overflow-hidden">{{ item.name }}</span>
+            <a-input
+              v-if="item.id === renamingId"
+              :ref="(el: any) => el?.focus?.()"
+              v-model:value="renameValue"
+              size="small"
+              class="flex-1"
+              @click.stop
+              @press-enter="commitRename"
+              @blur="commitRename"
+              @keydown.esc.stop="cancelRename"
+            />
+            <span
+              v-else
+              class="flex-1 overflow-hidden"
+              title="双击重命名"
+              @dblclick.stop="startRename(item)"
+            >{{ item.name }}</span>
             <a-popconfirm
               v-if="item.id !== '0'"
               title="Are you sure to delete?"
@@ -531,6 +657,34 @@ onBeforeUnmount(() => {
           <close-outlined />
         </template>
       </a-switch>
+
+      <a-popover
+        v-if="ruleProblems.length > 0"
+        placement="bottomRight"
+        title="以下规则没有生效"
+      >
+        <template #content>
+          <ul class="m-0 pl-4 max-w-[420px] list-disc">
+            <li
+              v-for="(problem, idx) in ruleProblems"
+              :key="idx"
+              class="break-all"
+            >
+              {{ problem }}
+            </li>
+          </ul>
+        </template>
+        <warning-two-tone
+          two-tone-color="#faad14"
+          class="flex items-center justify-center h-[22px] text-[18px] leading-none align-middle"
+        />
+      </a-popover>
+
+      <highlight-two-tone
+        title="格式化"
+        class="flex items-center justify-center h-[22px] text-[18px] leading-none align-middle"
+        @click="handleFormat"
+      />
 
       <a-dropdown :trigger="['click']">
         <bulb-two-tone class="flex items-center justify-center h-[22px] text-[18px] leading-none align-middle" />

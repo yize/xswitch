@@ -56,7 +56,11 @@ class ExtensionBridge {
         resolve(false);
       });
     });
-    if (active) throw new Error("Another XSwitch MCP server is already running");
+    if (active) {
+      throw new Error(
+        "Another XSwitch MCP server is already running (another AI session is connected). XSwitch supports one MCP session at a time: close that session or stop its xswitch MCP server, then reconnect."
+      );
+    }
     fs.unlinkSync(socketPath);
   }
 
@@ -157,10 +161,13 @@ class ExtensionBridge {
     this.#rejectPending(new Error("XSwitch MCP server stopped"));
     this.#rejectConnectionWaiters(new Error("XSwitch MCP server stopped"));
     this.socket?.destroy();
+    // 只清理自己创建的 socket。启动失败（例如另一个会话的服务已在监听）时
+    // 这里不能删文件，否则会把正在工作的那个服务的 socket 一并删掉。
+    const ownsSocket = Boolean(this.server?.listening);
     if (this.server) {
       await new Promise((resolve) => this.server.close(resolve));
     }
-    if (process.platform !== "win32" && fs.existsSync(socketPath)) {
+    if (ownsSocket && process.platform !== "win32" && fs.existsSync(socketPath)) {
       fs.unlinkSync(socketPath);
     }
   }
@@ -198,7 +205,7 @@ mcp.registerTool(
   {
     title: "Get XSwitch state",
     description:
-      "Read XSwitch's enabled state, global options, rule groups, proxy rules, and CORS patterns. Call this before changing existing rules.",
+      "Read XSwitch's enabled state, global options, rule groups (proxy rules, CORS patterns, dev-server mappings), and rule_status: whether the browser actually accepted the current rules and which ones were skipped and why. Call this before changing existing rules.",
     annotations: {
       readOnlyHint: true,
       idempotentHint: true,
@@ -228,13 +235,52 @@ mcp.registerTool(
   {
     title: "Create or update an XSwitch rule group",
     description:
-      "Create a rule group when group_id is omitted, or partially update an existing group. Omitted fields are preserved. Proxy entries are [match, replacement] pairs. A local rollback snapshot is created before writing.",
+      "Create a rule group when group_id is omitted, or partially update an existing group. Omitted fields are preserved. A local rollback snapshot is created before writing. The response includes rule_status (applied, active_browser_rules, skipped_rules with reasons); if the browser rejects the whole batch the write is rolled back and an error is returned. To run a local dev server on a production page, prefer map_xswitch_dev_server over hand-written proxy rules.",
     inputSchema: {
       group_id: z.string().optional().describe("Existing group ID; omit to create"),
       name: z.string().min(1).optional().describe("Required when creating"),
       active: z.boolean().optional(),
-      proxy: z.array(z.tuple([z.string(), z.string()])).optional(),
-      cors: z.array(z.string()).optional(),
+      proxy: z
+        .array(z.tuple([z.string(), z.string()]))
+        .optional()
+        .describe(
+          "[match, replacement] pairs. A match containing any of \\ [ ] ( ) * $ ^ is a regex (RE2 syntax: no lookahead/lookbehind/backreferences), otherwise a literal substring. Use $1..$9 in the replacement for capture groups. The first match in the URL is replaced, and the resulting URL is matched against all rules again, so a rule whose output still matches its own pattern loops forever. WebSocket connections cannot be redirected."
+        ),
+      cors: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "Plain domains (optionally with port/path prefix, e.g. 127.0.0.1:3000) whose responses get permissive CORS headers. Regex is not supported here. Does not work for requests sent with credentials."
+        ),
+      dev: z
+        .array(
+          z.object({
+            page: z.string(),
+            server: z.string(),
+            entry: z.string().optional(),
+            styles: z.string().optional(),
+          })
+        )
+        .optional()
+        .describe("Dev-server mappings; see map_xswitch_dev_server for field meanings."),
+      headers: z
+        .array(
+          z.object({
+            match: z.string(),
+            request: z.record(z.string(), z.string().nullable()).optional(),
+            response: z.record(z.string(), z.string().nullable()).optional(),
+          })
+        )
+        .optional()
+        .describe(
+          "Header rules. match uses the same literal-or-RE2 syntax as proxy matches and is tested against the request URL (for a redirected request, the target URL). request/response map header names to a value to set, or null to remove. Use this to re-add Authorization on a redirect target: browsers drop it on cross-origin redirects. Values are stored in plain text in the extension."
+        ),
+      pages: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "Domains (e.g. app.example.com) of the pages this group applies to. When set, the group's proxy, cors and headers rules only affect requests made by pages on those domains, including subdomains; address-bar navigations are not affected. Empty array removes the restriction."
+        ),
     },
     annotations: {
       readOnlyHint: false,
@@ -244,6 +290,48 @@ mcp.registerTool(
     },
   },
   tool((input) => bridge.call("upsert_rule_group", input))
+);
+
+mcp.registerTool(
+  "map_xswitch_dev_server",
+  {
+    title: "Run a local dev server on a live page",
+    description:
+      "Make a deployed page load its front-end code from a local dev server (Vite and similar), so local edits show up on the real origin with real cookies and data, including hot module reload, without deploying. XSwitch swaps the page's entry script for a loader that replays the dev server's index.html module scripts, blocks the deployed stylesheets, forwards dev-only asset paths, adds CORS headers for the dev server, and strips the page's Content-Security-Policy header. One mapping per page origin; calling again updates it. After enabling, reload the page and check window.__xswitch_dev__.status in the page ('ready' or 'error'). Only front-end assets are replaced; server-rendered HTML and backend behaviour still come from the deployed site.",
+    inputSchema: {
+      page: z
+        .string()
+        .describe("Deployed page URL; only its origin is used, e.g. https://app.example.com"),
+      server: z
+        .string()
+        .describe(
+          "Local dev server URL including the app's base path, e.g. http://localhost:5173/ or http://localhost:5173/static/dist/"
+        ),
+      entry: z
+        .string()
+        .optional()
+        .describe(
+          "RE2 path regex (starting with /) for the deployed entry script(s) to replace. Default matches .js files in any assets/ directory."
+        ),
+      styles: z
+        .string()
+        .optional()
+        .describe(
+          "RE2 path regex (starting with /) for deployed stylesheets to block. Default matches .css files in any assets/ directory."
+        ),
+      enabled: z
+        .boolean()
+        .optional()
+        .describe("false turns the mapping off but keeps it; default true"),
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  tool((input) => bridge.call("map_dev_server", input))
 );
 
 mcp.registerTool(

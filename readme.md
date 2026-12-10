@@ -24,9 +24,13 @@
 - [x] 采用 [jsonc](https://komkom.github.io/) 以支持在转发规则中写注释
 - [x] 可以使用 Monaco Editor（VSCode）中的部分快捷键，比如通过 `⌘K` `⌘F` 组合键可以实现格式化 JSON 的功能 
 - [x] 自动补全
-- [x] 支持 CORS，支持 withCredentials
+- [x] 支持 CORS（不含带凭证的请求，见下方“限制”）
 - [x] 跨域和缓存禁用键（右键点击浏览器工具栏的 XSwitch 插件图标 - 设置）
-- [x] 分组规则
+- [x] 分组规则，双击分组名可重命名
+- [x] 免部署预览：让线上页面直接运行本地 dev server 的代码
+- [x] 为请求和响应设置、删除请求头
+- [x] 让一个分组只对指定域名的页面生效
+- [x] 规则没有生效时，在面板右上角给出具体原因
 
 ## 用法
 
@@ -71,6 +75,94 @@
 }
 ```
 
+## 请求头
+
+`headers` 可以为匹配到的请求设置或删除请求头、响应头。`match` 的写法和转发规则的匹配串一样（子串或正则），值写 `null` 表示删除。
+
+```js
+{
+  "proxy": [
+    ["https://api.example.com/", "http://127.0.0.1:4000/"]
+  ],
+  // 浏览器在跨域重定向后会丢弃 Authorization，这里给转发目标补回去
+  "headers": [
+    {
+      "match": "127.0.0.1:4000",
+      "request": { "Authorization": "Bearer xxx" },
+      "response": { "x-frame-options": null }
+    }
+  ]
+}
+```
+
+请求头的值以明文保存在扩展的本地存储里，不要写入长期有效的敏感凭证。
+
+## 只对指定页面生效
+
+在分组里加上 `pages`，这个分组的转发、CORS、请求头规则就只对这些域名（含子域名）的页面发出的请求生效，不会影响其他网站。
+
+```js
+{
+  "pages": ["app.example.com"],
+  "proxy": [
+    ["https://cdn.example.com/app.js", "http://127.0.0.1:3000/app.js"]
+  ]
+}
+```
+
+直接在地址栏打开的页面没有“发起页面”，不受带 `pages` 的分组影响。
+
+## 限制
+
+规则由浏览器原生的 `declarativeNetRequest` 执行，以下情况做不到或有约束：
+
+- 正则使用 RE2 语法，不支持前瞻、后顾和反向引用；不支持的规则会被单独跳过，其余规则照常生效
+- 替换后的地址会重新参与匹配。纯字符串规则（如 `a.js` → `a.json`）已自动处理为只替换一次；正则规则如果替换结果仍命中自身，会被跳过并提示
+- WebSocket 连接不能被转发
+- 带凭证（`withCredentials` / `credentials: "include"`）的跨域请求无法通过 `cors` 放行；用下面的“免部署预览”可以避开跨域
+- 预检请求返回非 2xx 时无法修正；请求方法和响应内容不能修改
+- 转发到其他域名后，原域名的 Cookie 不会带过去，`Authorization` 也会被浏览器丢弃（可用 `headers` 补回）
+- “清除缓存”只在请求命中规则时触发，不再影响其他网站
+
+## 免部署预览：在线上页面运行本地代码
+
+开发时想看到改动在真实环境里的效果，通常要先部署。`dev` 映射可以让线上页面直接加载本地 dev server（Vite 等）的代码：域名、登录态和数据都是线上的，前端代码是本地的，保存后热更新，不需要部署。
+
+```js
+{
+  "dev": [
+    {
+      "page": "https://app.example.com", // 线上页面，只取 origin
+      "server": "http://localhost:5173/" // 本地 dev server，带上应用的 base 路径
+    }
+  ]
+}
+```
+
+在编辑器里输入 `dev` 可以快速插入。启动本地 dev server 后刷新线上页面即可；页面里的 `window.__xswitch_dev__.status` 为 `ready` 表示正在运行本地代码，为 `error` 时 `window.__xswitch_dev__.error` 会给出原因。
+
+一条映射会自动完成这些事：
+
+- 把线上入口脚本换成加载器，按顺序重放 dev server `index.html` 里的模块脚本（HMR 客户端、框架预置脚本、应用入口），因此不依赖具体框架
+- 屏蔽线上样式表，避免和本地样式叠加
+- 把线上域名下的 `/src`、`/@vite`、`/node_modules` 等开发路径转到 dev server
+- 为 dev server 的响应补上 CORS 头（仅对该页面生效）
+- 去掉该页面的 `Content-Security-Policy` 响应头
+
+可选项：
+
+| 字段 | 说明 | 默认 |
+| --- | --- | --- |
+| `entry` | 线上入口脚本的路径正则（以 `/` 开头） | 任意 `assets/` 目录下的 `.js` |
+| `styles` | 需要屏蔽的线上样式表路径正则 | 任意 `assets/` 目录下的 `.css` |
+
+注意：
+
+- 只替换前端资源，服务端渲染的 HTML 和后端逻辑仍然来自线上
+- 线上页面首次访问本地地址时，Chrome 可能弹出“本地网络访问”授权，需要允许一次
+- 通过 `<meta>` 标签声明的 CSP 无法移除
+- 已在 Vite 8 的原生、Vue、React 项目上验证，其他构建工具未验证
+
 ## 通过 MCP 使用 AI 配置规则
 
 XSwitch 内置本地 `stdio` MCP Server，并通过 Chrome Native Messaging 与扩展安全通信。规则和通信都保留在本机，普通网页不能调用规则读写接口。
@@ -80,12 +172,15 @@ XSwitch 内置本地 `stdio` MCP Server，并通过 Chrome Native Messaging 与�
 MCP 默认开启，可在设置页随时断开。它提供以下工具：
 
 - `get_xswitch_state`：读取开关、选项和全部规则分组
-- `upsert_xswitch_rule_group`：增量新增或修改分组、转发规则和 CORS 匹配项
+- `upsert_xswitch_rule_group`：增量新增或修改分组、转发规则、CORS 匹配项、请求头规则、生效页面和 dev 映射
+- `map_xswitch_dev_server`：把线上页面映射到本地 dev server（见上文“免部署预览”），重复调用即更新，`enabled: false` 停用
 - `delete_xswitch_rule_group`：删除非默认分组
 - `set_xswitch_enabled`：启用或停用全部 XSwitch 规则
 - `set_xswitch_options`：修改清除缓存和 CORS 全局选项
 - `list_xswitch_backups`：查看最近的本机回滚快照
 - `restore_xswitch_backup`：恢复指定快照；省略备份 ID 时撤销最近一次 MCP 修改
+
+写操作的返回值带有 `rule_status`：规则是否真的被浏览器接受、当前生效的规则条数，以及被跳过的规则和原因（例如使用了浏览器不支持的正则写法）。整批规则被浏览器拒绝时，写入会自动回滚并返回错误。
 
 所有 MCP 写操作都会先在扩展本地保存完整快照。写入或校验失败时会自动恢复；成功写入后保留最近 10 份历史。备份内容不会通过列表工具返回，也不会离开本机。
 
