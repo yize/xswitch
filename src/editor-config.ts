@@ -1,4 +1,4 @@
-import type { editor } from "monaco-editor/esm/vs/editor/editor.api";
+import type { editor } from "monaco-editor/editor/editor.api";
 import {
   DEFAULT_DATA,
   LANGUAGE_JSON,

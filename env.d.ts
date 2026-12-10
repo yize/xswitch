@@ -16,9 +16,6 @@ declare module "*?worker" {
   export default workerConstructor;
 }
 
-// Monaco 深路径 editor.api / json.contribution 的类型通过 tsconfig paths
-// 指向各自的 .d.ts；json 贡献的 .d.ts 为 export {}，代码里用类型断言取 jsonDefaults。
-
 declare global {
   interface Window {
     MonacoEnvironment?: import("monaco-editor").Environment;
