@@ -16,6 +16,23 @@ import {
 import { JSONC2JSON, JSON_Parse } from "./utils";
 import { Enabled, ThemeMode } from "./enums";
 
+/** 规则分组（popup 上的标签页）。id "0" 是始终存在的默认分组。 */
+export interface ConfigItem {
+  id: string;
+  name: string;
+  active: boolean;
+}
+
+/** 按分组 id 存放的规则：JSONC 原文 / 解析后的 JSON（解析失败存空字符串） */
+type JsoncByGroup = Record<string, string>;
+type JsonByGroup = Record<string, object | string>;
+
+/**
+ * 早期版本把整份配置存成一个字符串，后来才改成按分组存；
+ * 读到字符串时按旧格式处理。
+ */
+type MaybeLegacy<T> = T | string;
+
 interface ConfigStorage {
   [JSONC_CONFIG]: string | undefined;
 }
@@ -23,6 +40,11 @@ interface OptionsStorage {
   [CLEAR_CACHE_ENABLED]: string;
   [CORS_ENABLED_STORAGE_KEY]: string;
   [MCP_ENABLED_STORAGE_KEY]: string;
+}
+export interface OptionsInput {
+  clearCacheEnabled?: boolean;
+  corsEnabled?: boolean;
+  mcpEnabled?: boolean;
 }
 
 interface ChromeStorageManagerProps {
@@ -50,9 +72,18 @@ export class ChromeStorageManager {
       : chrome.storage.local;
   }
 
-  get(keyOrObj: any, callback?: (result: any) => void): Promise<any> {
+  /**
+   * 传对象时：键为要读的字段、值为缺省值，返回值与缺省值同构。
+   * 传字符串时：只读这一个字段，不存在则为 undefined。
+   */
+  get<K extends string>(key: K): Promise<Partial<Record<K, unknown>>>;
+  get<T extends object>(defaults: T, callback?: (result: T) => void): Promise<T>;
+  get(
+    keyOrDefaults: string | object,
+    callback?: (result: any) => void
+  ): Promise<any> {
     return new Promise((resolve, reject) => {
-      this.storageFn.get(keyOrObj, (result: any) => {
+      this.storageFn.get(keyOrDefaults as any, (result) => {
         if (chrome.runtime.lastError) {
           reject(chrome.runtime.lastError);
         } else {
@@ -63,7 +94,7 @@ export class ChromeStorageManager {
     });
   }
 
-  set(obj: any, callback?: (result: any) => void): Promise<any> {
+  set<T extends object>(obj: T, callback?: (result: T) => void): Promise<T> {
     return new Promise((resolve, reject) => {
       this.storageFn.set(obj, () => {
         if (chrome.runtime.lastError) {
@@ -81,242 +112,159 @@ const csmInstance = new ChromeStorageManager({
   useChromeStorageSyncFn: USE_CHROME_STORAGE_SYNC_FN, // we can also make this option configurable
 });
 
+function defaultConfigItems(): ConfigItem[] {
+  return [{ id: "0", name: "Current", active: true }];
+}
+
+function asGroupMap<T>(value: MaybeLegacy<Record<string, T>>): Record<string, T> {
+  return typeof value === "string" ? {} : value;
+}
+
 /**
  * 兼容 chrome.storage.sync 历史数据的逻辑
  */
-function checkAndSyncHistorialSyncStorageDataToLocal() {
-  const historyStorageKeyOrObj = {
-    [JSONC_CONFIG]: {
-      0: "",
-    },
-    [JSON_CONFIG]: {},
-    [TAB_LIST]: [
+async function checkAndSyncHistorialSyncStorageDataToLocal(): Promise<void> {
+  const { [SYNC_STORAGE_DATA_HAS_BEEN_MIGARATED_TO_LOCAL]: flag } =
+    await csmInstance.get({
+      [SYNC_STORAGE_DATA_HAS_BEEN_MIGARATED_TO_LOCAL]: { migarated: false },
+    });
+  if (flag.migarated) return;
+
+  const hisData = await new Promise<{
+    [JSONC_CONFIG]: JsoncByGroup;
+    [JSON_CONFIG]: JsonByGroup;
+    [TAB_LIST]: ConfigItem[];
+    [ACTIVE_KEYS]: string[];
+  }>((resolve) => {
+    chrome.storage.sync.get(
       {
-        id: "0",
-        name: "Current",
-        active: true,
-      },
-    ],
-    [ACTIVE_KEYS]: ["0"],
-  };
-  const migaratedFlag = {
-    [SYNC_STORAGE_DATA_HAS_BEEN_MIGARATED_TO_LOCAL]: {
-      migarated: false,
-    },
-  };
-
-  csmInstance.get(migaratedFlag, (result: any) => {
-    if (!result[SYNC_STORAGE_DATA_HAS_BEEN_MIGARATED_TO_LOCAL].migarated) {
-      chrome.storage.sync.get(historyStorageKeyOrObj, (hisData: any) => {
-        const stash: any = {
-          [JSONC_CONFIG]: {},
-          [JSON_CONFIG]: {},
-        };
-        hisData[TAB_LIST].forEach((tab: any) => {
-          stash[JSONC_CONFIG][tab.id] = hisData[JSONC_CONFIG][tab.id];
-          stash[JSON_CONFIG][tab.id] = hisData[JSON_CONFIG][tab.id];
-        });
-
-        csmInstance.set({
-          [SYNC_STORAGE_DATA_HAS_BEEN_MIGARATED_TO_LOCAL]: {
-            migarated: true,
-          },
-          ...hisData,
-          ...stash,
-        });
-      });
-    }
-  });
-}
-
-checkAndSyncHistorialSyncStorageDataToLocal();
-
-export function getConfig(editingConfigKey: string): Promise<ConfigStorage> {
-  return new Promise((resolve) => {
-    csmInstance.get(
-      {
-        [JSONC_CONFIG]: {
-          0: "",
-        },
-      },
-      (result: any) => {
-        if (typeof result[JSONC_CONFIG] === "string") {
-          return resolve({
-            [JSONC_CONFIG]: result[JSONC_CONFIG],
-          });
-        }
-        resolve({
-          [JSONC_CONFIG]: result[JSONC_CONFIG][editingConfigKey],
-        });
-      }
-    );
-  });
-}
-
-export function getActiveKeys(): Promise<any> {
-  return new Promise((resolve) => {
-    csmInstance.get(
-      {
+        [JSONC_CONFIG]: { 0: "" },
+        [JSON_CONFIG]: {},
+        [TAB_LIST]: defaultConfigItems(),
         [ACTIVE_KEYS]: ["0"],
       },
-      (result: any) => {
-        resolve(result[ACTIVE_KEYS]);
-      }
+      (data) => resolve(data as any)
     );
   });
+  const stash: { [JSONC_CONFIG]: JsoncByGroup; [JSON_CONFIG]: JsonByGroup } = {
+    [JSONC_CONFIG]: {},
+    [JSON_CONFIG]: {},
+  };
+  hisData[TAB_LIST].forEach((tab) => {
+    stash[JSONC_CONFIG][tab.id] = hisData[JSONC_CONFIG][tab.id];
+    stash[JSON_CONFIG][tab.id] = hisData[JSON_CONFIG][tab.id];
+  });
+
+  await csmInstance.set({
+    [SYNC_STORAGE_DATA_HAS_BEEN_MIGARATED_TO_LOCAL]: { migarated: true },
+    ...hisData,
+    ...stash,
+  });
+}
+
+checkAndSyncHistorialSyncStorageDataToLocal().catch((error) => {
+  console.error("[XSwitch] 迁移 storage.sync 历史数据失败", error);
+});
+
+export async function getConfig(
+  editingConfigKey: string
+): Promise<ConfigStorage> {
+  const result = await csmInstance.get<{
+    [JSONC_CONFIG]: MaybeLegacy<JsoncByGroup>;
+  }>({ [JSONC_CONFIG]: { 0: "" } });
+  const jsonc = result[JSONC_CONFIG];
+  return {
+    [JSONC_CONFIG]:
+      typeof jsonc === "string" ? jsonc : jsonc[editingConfigKey],
+  };
+}
+
+export async function getActiveKeys(): Promise<string[]> {
+  const result = await csmInstance.get({ [ACTIVE_KEYS]: ["0"] });
+  return result[ACTIVE_KEYS];
 }
 
 export function setActiveKeys(keys?: string[]): Promise<object> {
-  return new Promise((resolve) => {
-    csmInstance.set(
-      {
-        [ACTIVE_KEYS]: keys,
-      },
-      resolve
-    );
+  return csmInstance.set({ [ACTIVE_KEYS]: keys });
+}
+
+export async function getConfigItems(): Promise<ConfigItem[]> {
+  const result = await csmInstance.get({ [TAB_LIST]: defaultConfigItems() });
+  return result[TAB_LIST];
+}
+
+export function setConfigItems(items: ConfigItem[]): Promise<object> {
+  return csmInstance.set({
+    [TAB_LIST]: items.slice(),
+    [ACTIVE_KEYS]: items.filter((item) => item.active).map((item) => item.id),
   });
 }
 
-export function getConfigItems(): Promise<any> {
-  return new Promise((resolve) => {
-    csmInstance.get(
-      {
-        [TAB_LIST]: [
-          {
-            id: "0",
-            name: "Current",
-            active: true,
-          },
-        ],
-      },
-      (result: any) => {
-        resolve(result[TAB_LIST]);
-      }
-    );
-  });
-}
-
-export function setConfigItems(items?: any): Promise<object> {
-  return new Promise((resolve) => {
-    csmInstance.set(
-      {
-        [TAB_LIST]: items.slice(),
-        [ACTIVE_KEYS]: items
-          .filter((item: any) => item.active)
-          .map((item: any) => item.id),
-      },
-      resolve
-    );
-  });
-}
-
-export function getEditingConfigKey(): Promise<string> {
-  return new Promise((resolve) => {
-    csmInstance.get(
-      {
-        [EDITING_CONFIG_KEY]: "0",
-      },
-      (result: any) => {
-        resolve(result[EDITING_CONFIG_KEY]);
-      }
-    );
-  });
+export async function getEditingConfigKey(): Promise<string> {
+  const result = await csmInstance.get({ [EDITING_CONFIG_KEY]: "0" });
+  return result[EDITING_CONFIG_KEY];
 }
 
 export function setEditingConfigKey(key: string): Promise<object> {
-  return new Promise((resolve) => {
-    csmInstance.set(
-      {
-        [EDITING_CONFIG_KEY]: key,
-      },
-      resolve
-    );
-  });
+  return csmInstance.set({ [EDITING_CONFIG_KEY]: key });
 }
 
-export function saveConfig(
+export async function saveConfig(
   jsonc: string,
   editingConfigKey: string
-): Promise<any> {
+): Promise<object> {
   const json = JSONC2JSON(jsonc);
+  const result = await csmInstance.get<{
+    [JSONC_CONFIG]: MaybeLegacy<JsoncByGroup>;
+    [JSON_CONFIG]: MaybeLegacy<JsonByGroup>;
+  }>({ [JSONC_CONFIG]: {}, [JSON_CONFIG]: {} });
 
-  return new Promise((resolve) => {
-    csmInstance.get(
-      {
-        [JSONC_CONFIG]: {},
-        [JSON_CONFIG]: {},
-      },
-      (result: any) => {
-        // migrate
-        if (typeof result[JSONC_CONFIG] === "string") {
-          result[JSONC_CONFIG] = {};
-          result[JSON_CONFIG] = {};
-        }
-
-        result[JSONC_CONFIG][editingConfigKey] = jsonc;
-
-        JSON_Parse(json, (error, parsedJSON) => {
-          if (!error) {
-            result[JSON_CONFIG][editingConfigKey] = parsedJSON;
-            return;
-          }
-          result[JSON_CONFIG][editingConfigKey] = "";
-        });
-
-        csmInstance.set(result, resolve);
-      }
-    );
+  // 旧格式（整份字符串）直接丢弃，改存为按分组的结构
+  const next = {
+    [JSONC_CONFIG]: asGroupMap(result[JSONC_CONFIG]),
+    [JSON_CONFIG]:
+      typeof result[JSONC_CONFIG] === "string"
+        ? {}
+        : asGroupMap(result[JSON_CONFIG]),
+  };
+  next[JSONC_CONFIG][editingConfigKey] = jsonc;
+  next[JSON_CONFIG][editingConfigKey] = "";
+  JSON_Parse(json, (error, parsedJSON) => {
+    if (!error) {
+      next[JSON_CONFIG][editingConfigKey] = parsedJSON as object;
+    }
   });
+
+  return csmInstance.set(next);
 }
 
-export function getChecked(): Promise<string> {
-  return new Promise((resolve) => {
-    csmInstance.get(DISABLED, (result: any) => {
-      resolve(result[DISABLED]);
-    });
-  });
+export async function getChecked(): Promise<string | undefined> {
+  const result = await csmInstance.get(DISABLED);
+  return result[DISABLED] as string | undefined;
 }
 
 export function setChecked(checked?: boolean): Promise<object> {
-  return new Promise((resolve) => {
-    csmInstance.set(
-      {
-        [DISABLED]: checked ? Enabled.YES : Enabled.NO,
-      },
-      resolve
-    );
-  });
+  return csmInstance.set({ [DISABLED]: checked ? Enabled.YES : Enabled.NO });
 }
 
-export function getOptions(): Promise<OptionsStorage> {
-  return new Promise((resolve) => {
-    csmInstance.get(
-      {
-        [CLEAR_CACHE_ENABLED]: Enabled.YES,
-        [CORS_ENABLED_STORAGE_KEY]: Enabled.YES,
-        [MCP_ENABLED_STORAGE_KEY]: Enabled.YES,
-      },
-      (result: any) => {
-        resolve({
-          [CLEAR_CACHE_ENABLED]: result.clearCacheEnabled,
-          [CORS_ENABLED_STORAGE_KEY]: result.corsEnabled,
-          [MCP_ENABLED_STORAGE_KEY]: result.mcpEnabled,
-        });
-      }
-    );
+export async function getOptions(): Promise<OptionsStorage> {
+  const result = await csmInstance.get<OptionsStorage>({
+    [CLEAR_CACHE_ENABLED]: Enabled.YES,
+    [CORS_ENABLED_STORAGE_KEY]: Enabled.YES,
+    [MCP_ENABLED_STORAGE_KEY]: Enabled.YES,
   });
+  return {
+    [CLEAR_CACHE_ENABLED]: result[CLEAR_CACHE_ENABLED],
+    [CORS_ENABLED_STORAGE_KEY]: result[CORS_ENABLED_STORAGE_KEY],
+    [MCP_ENABLED_STORAGE_KEY]: result[MCP_ENABLED_STORAGE_KEY],
+  };
 }
 
-export function setOptions(options: any): Promise<OptionsStorage> {
-  return new Promise((resolve) => {
-    csmInstance.set(
-      {
-        clearCacheEnabled: options.clearCacheEnabled ? Enabled.YES : Enabled.NO,
-        corsEnabled: options.corsEnabled ? Enabled.YES : Enabled.NO,
-        mcpEnabled: options.mcpEnabled ? Enabled.YES : Enabled.NO,
-      },
-      resolve
-    );
+export function setOptions(options: OptionsInput): Promise<OptionsStorage> {
+  return csmInstance.set({
+    [CLEAR_CACHE_ENABLED]: options.clearCacheEnabled ? Enabled.YES : Enabled.NO,
+    [CORS_ENABLED_STORAGE_KEY]: options.corsEnabled ? Enabled.YES : Enabled.NO,
+    [MCP_ENABLED_STORAGE_KEY]: options.mcpEnabled ? Enabled.YES : Enabled.NO,
   });
 }
 
@@ -326,28 +274,15 @@ export function openLink(url: string, isInner: boolean = false): void {
   });
 }
 
-export function getThemeMode(): Promise<ThemeMode> {
-  return new Promise((resolve) => {
-    csmInstance.get(
-      {
-        [THEME_MODE_STORAGE_KEY]: ThemeMode.AUTO,
-      },
-      (result: any) => {
-        resolve(result[THEME_MODE_STORAGE_KEY] as ThemeMode);
-      }
-    );
+export async function getThemeMode(): Promise<ThemeMode> {
+  const result = await csmInstance.get({
+    [THEME_MODE_STORAGE_KEY]: ThemeMode.AUTO,
   });
+  return result[THEME_MODE_STORAGE_KEY];
 }
 
 export function setThemeMode(mode: ThemeMode): Promise<object> {
-  return new Promise((resolve) => {
-    csmInstance.set(
-      {
-        [THEME_MODE_STORAGE_KEY]: mode,
-      },
-      resolve
-    );
-  });
+  return csmInstance.set({ [THEME_MODE_STORAGE_KEY]: mode });
 }
 
 /**
@@ -358,7 +293,7 @@ export interface RuleExport {
   type: "xswitch-rules";
   version: number;
   exportedAt: string;
-  items: Array<{ id: string; name: string; active: boolean }>;
+  items: ConfigItem[];
   rules: Record<string, string>;
 }
 
@@ -399,35 +334,28 @@ export function isValidRuleExport(data: any): data is RuleExport {
 /**
  * 汇总当前全部规则分组为可分享的导出对象。
  */
-export function exportRules(): Promise<RuleExport> {
-  return new Promise((resolve) => {
-    csmInstance.get(
-      {
-        [TAB_LIST]: [{ id: "0", name: "Current", active: true }],
-        [JSONC_CONFIG]: {},
-      },
-      (result: any) => {
-        const items = (result[TAB_LIST] || []).map((it: any) => ({
-          id: it.id,
-          name: it.name,
-          active: !!it.active,
-        }));
-        const rawJsonc =
-          typeof result[JSONC_CONFIG] === "string" ? {} : result[JSONC_CONFIG];
-        const rules: Record<string, string> = {};
-        items.forEach((it: { id: string }) => {
-          rules[it.id] = rawJsonc[it.id] || "";
-        });
-        resolve({
-          type: RULE_EXPORT_TYPE,
-          version: RULE_EXPORT_VERSION,
-          exportedAt: new Date().toISOString(),
-          items,
-          rules,
-        });
-      }
-    );
+export async function exportRules(): Promise<RuleExport> {
+  const result = await csmInstance.get<{
+    [TAB_LIST]: ConfigItem[];
+    [JSONC_CONFIG]: MaybeLegacy<JsoncByGroup>;
+  }>({ [TAB_LIST]: defaultConfigItems(), [JSONC_CONFIG]: {} });
+  const items = (result[TAB_LIST] || []).map((it) => ({
+    id: it.id,
+    name: it.name,
+    active: !!it.active,
+  }));
+  const rawJsonc = asGroupMap(result[JSONC_CONFIG]);
+  const rules: Record<string, string> = {};
+  items.forEach((it) => {
+    rules[it.id] = rawJsonc[it.id] || "";
   });
+  return {
+    type: RULE_EXPORT_TYPE,
+    version: RULE_EXPORT_VERSION,
+    exportedAt: new Date().toISOString(),
+    items,
+    rules,
+  };
 }
 
 /**
@@ -436,100 +364,86 @@ export function exportRules(): Promise<RuleExport> {
  * - merge：把导入分组以全新 id 追加到现有分组之后（默认不激活，避免意外改变生效规则）。
  * JSON_CONFIG 均由 JSONC 重新解析生成，保证与编辑器文本一致。
  */
-export function importRules(
+export async function importRules(
   payload: RuleExport,
   mode: "merge" | "overwrite"
 ): Promise<void> {
-  return new Promise((resolve) => {
-    csmInstance.get(
-      {
-        [TAB_LIST]: [{ id: "0", name: "Current", active: true }],
-        [JSONC_CONFIG]: {},
-        [JSON_CONFIG]: {},
-      },
-      (result: any) => {
-        const curItems = result[TAB_LIST] || [];
-        const curJsonc =
-          typeof result[JSONC_CONFIG] === "string" ? {} : result[JSONC_CONFIG];
-        const curJson =
-          typeof result[JSON_CONFIG] === "string" ? {} : result[JSON_CONFIG];
+  const result = await csmInstance.get<{
+    [TAB_LIST]: ConfigItem[];
+    [JSONC_CONFIG]: MaybeLegacy<JsoncByGroup>;
+    [JSON_CONFIG]: MaybeLegacy<JsonByGroup>;
+  }>({
+    [TAB_LIST]: defaultConfigItems(),
+    [JSONC_CONFIG]: {},
+    [JSON_CONFIG]: {},
+  });
+  const curItems = result[TAB_LIST] || [];
+  const curJsonc = asGroupMap(result[JSONC_CONFIG]);
+  const curJson = asGroupMap(result[JSON_CONFIG]);
 
-        let items: Array<{ id: string; name: string; active: boolean }>;
-        const jsonc: Record<string, string> = {};
-        const json: Record<string, object | string> = {};
+  let items: ConfigItem[];
+  const jsonc: JsoncByGroup = {};
+  const json: JsonByGroup = {};
 
-        if (mode === "overwrite") {
-          items = payload.items.map((it) => ({
-            id: it.id,
-            name: it.name,
-            active: !!it.active,
-          }));
-          items.forEach((it) => {
-            const content = payload.rules[it.id] || "";
-            jsonc[it.id] = content;
-            json[it.id] = safeParseJsonc(content);
-          });
-          // 应用假定始终存在 id 为 "0" 的默认分组，缺失时补上。
-          if (!items.some((it) => it.id === "0")) {
-            items.unshift({ id: "0", name: "Current", active: true });
-            jsonc["0"] = DEFAULT_DATA;
-            json["0"] = safeParseJsonc(DEFAULT_DATA);
-          }
-        } else {
-          items = curItems.slice();
-          Object.assign(jsonc, curJsonc);
-          Object.assign(json, curJson);
-          const base = Date.now();
-          payload.items.forEach((it, idx) => {
-            const newId = String(base + idx);
-            items.push({ id: newId, name: it.name, active: false });
-            const content = payload.rules[it.id] || "";
-            jsonc[newId] = content;
-            json[newId] = safeParseJsonc(content);
-          });
-        }
+  if (mode === "overwrite") {
+    items = payload.items.map((it) => ({
+      id: it.id,
+      name: it.name,
+      active: !!it.active,
+    }));
+    items.forEach((it) => {
+      const content = payload.rules[it.id] || "";
+      jsonc[it.id] = content;
+      json[it.id] = safeParseJsonc(content);
+    });
+    // 应用假定始终存在 id 为 "0" 的默认分组，缺失时补上。
+    if (!items.some((it) => it.id === "0")) {
+      items.unshift({ id: "0", name: "Current", active: true });
+      jsonc["0"] = DEFAULT_DATA;
+      json["0"] = safeParseJsonc(DEFAULT_DATA);
+    }
+  } else {
+    items = curItems.slice();
+    Object.assign(jsonc, curJsonc);
+    Object.assign(json, curJson);
+    const base = Date.now();
+    payload.items.forEach((it, idx) => {
+      const newId = String(base + idx);
+      items.push({ id: newId, name: it.name, active: false });
+      const content = payload.rules[it.id] || "";
+      jsonc[newId] = content;
+      json[newId] = safeParseJsonc(content);
+    });
+  }
 
-        const activeKeys = items
-          .filter((it) => it.active)
-          .map((it) => it.id);
-
-        csmInstance.set(
-          {
-            [TAB_LIST]: items,
-            [ACTIVE_KEYS]: activeKeys,
-            [JSONC_CONFIG]: jsonc,
-            [JSON_CONFIG]: json,
-          },
-          () => resolve()
-        );
-      }
-    );
+  await csmInstance.set({
+    [TAB_LIST]: items,
+    [ACTIVE_KEYS]: items.filter((it) => it.active).map((it) => it.id),
+    [JSONC_CONFIG]: jsonc,
+    [JSON_CONFIG]: json,
   });
 }
 
-export function removeUnusedItems() {
-  csmInstance.get(
-    {
-      [JSONC_CONFIG]: {},
-      [JSON_CONFIG]: {},
-      [TAB_LIST]: [
-        {
-          id: "0",
-          name: "Current",
-          active: true,
-        },
-      ],
-    },
-    (result: any) => {
-      const stash: any = {
-        [JSONC_CONFIG]: {},
-        [JSON_CONFIG]: {},
-      };
-      result[TAB_LIST].forEach((tab: any) => {
-        stash[JSONC_CONFIG][tab.id] = result[JSONC_CONFIG][tab.id];
-        stash[JSON_CONFIG][tab.id] = result[JSON_CONFIG][tab.id];
-      });
-      csmInstance.set(stash, () => {});
-    }
-  );
+/** 清掉已删除分组残留的规则文本和解析结果 */
+export async function removeUnusedItems(): Promise<void> {
+  const result = await csmInstance.get<{
+    [JSONC_CONFIG]: MaybeLegacy<JsoncByGroup>;
+    [JSON_CONFIG]: MaybeLegacy<JsonByGroup>;
+    [TAB_LIST]: ConfigItem[];
+  }>({
+    [JSONC_CONFIG]: {},
+    [JSON_CONFIG]: {},
+    [TAB_LIST]: defaultConfigItems(),
+  });
+  const jsonc = asGroupMap(result[JSONC_CONFIG]);
+  const json = asGroupMap(result[JSON_CONFIG]);
+  const stash: { [JSONC_CONFIG]: JsoncByGroup; [JSON_CONFIG]: JsonByGroup } = {
+    [JSONC_CONFIG]: {},
+    [JSON_CONFIG]: {},
+  };
+  result[TAB_LIST].forEach((tab) => {
+    stash[JSONC_CONFIG][tab.id] = jsonc[tab.id];
+    stash[JSON_CONFIG][tab.id] = json[tab.id];
+  });
+  await csmInstance.set(stash);
 }
