@@ -17,10 +17,12 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          # 与本地开发保持一致用 Node 24（npm 11）；npm 10 安装本仓库依赖曾报 edgesOut 错误
+          node-version: 24
+          cache: npm
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
       - name: Lint
         run: npm run lint
@@ -28,5 +30,9 @@ jobs:
       - name: Test
         run: npm test
 
-      - name: Build
+      # build 内含扩展源码和测试代码的类型检查
+      - name: Build extension
         run: npm run build
+
+      - name: Build MCP bridge
+        run: npm run mcp:build

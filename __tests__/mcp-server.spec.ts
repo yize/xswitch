@@ -59,7 +59,9 @@ describe("XSwitch MCP server", () => {
       });
       await new Promise((resolve) => setTimeout(resolve, 100));
       const extension = net.createConnection(socketPath);
-      cleanup.push(() => extension.destroy());
+      cleanup.push(() => {
+        extension.destroy();
+      });
       const decoder = new JsonLineDecoder();
       extension.on("data", (chunk) => {
         for (const message of decoder.push(chunk)) {

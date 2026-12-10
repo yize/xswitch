@@ -5,14 +5,17 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc --noEmit && vite build",
+    "typecheck": "vue-tsc --noEmit && vue-tsc --noEmit -p tsconfig.test.json",
+    "build": "npm run typecheck && vite build",
     "build:only": "vite build",
     "preview": "vite preview",
+    "package": "npm run build && rm -f xswitch-$npm_package_version-chrome-web-store.zip && cd dist && zip -qrX ../xswitch-$npm_package_version-chrome-web-store.zip . -x '.*' && cd .. && shasum -a 256 xswitch-$npm_package_version-chrome-web-store.zip",
     "lint": "eslint . --ext .ts,.tsx,.vue",
     "test": "vitest run",
     "test:watch": "vitest",
     "mcp:start": "node mcp/server.js",
-    "mcp:install-host": "npm --prefix mcp run build && node mcp/install-host.js"
+    "mcp:build": "npm --prefix mcp run build",
+    "mcp:install-host": "npm run mcp:build && node mcp/install-host.js"
   },
   "repository": "https://github.com/yize/xswitch.git",
   "license": "MIT",

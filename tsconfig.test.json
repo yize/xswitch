@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "allowJs": true,
+    "types": ["chrome", "node", "vite/client", "vitest/globals"]
+  },
+  "include": ["__tests__/**/*.ts", "env.d.ts"],
+  "exclude": ["node_modules", "dist"]
+}
