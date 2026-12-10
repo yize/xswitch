@@ -8,8 +8,8 @@ import {
   isSelfMatchingRule,
   normalizeHeaderRule,
   resolvePageHosts,
-  updateDeclarativeNetRequestRules,
 } from '../src/declarative-net-request';
+import { updateDeclarativeNetRequestRules } from '../src/dynamic-rules';
 
 describe('generateProxyRules', () => {
   test('plain string rule is escaped to a literal regexFilter', () => {

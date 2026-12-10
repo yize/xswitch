@@ -1,5 +1,4 @@
 import { Enabled } from "./enums";
-import { applyEdits, modify, parse } from "jsonc-parser";
 import {
   exportRules,
   getChecked,
@@ -9,28 +8,32 @@ import {
   setOptions,
   type RuleExport,
 } from "./chrome-storage";
-import { JSONC2JSON, JSON_Parse } from "./utils";
-import { DEFAULT_DATA, MCP_BACKUPS_STORAGE_KEY } from "./constants";
-import {
-  DEFAULT_DEV_ENTRY,
-  DEFAULT_DEV_STYLES,
-  normalizeDevMapping,
-  type DevMapping,
-} from "./dev-mapping";
-import {
-  normalizeHeaderRule,
-  resolvePageHosts,
-} from "./declarative-net-request";
+import { DEFAULT_DATA } from "./constants";
+import { normalizeDevMapping } from "./dev-mapping";
 import { getLastRuleApplyResult, requestRuleApply } from "./rule-status";
+import {
+  captureBackup,
+  ensureBackupRecovery,
+  getBackups,
+  removeBackup,
+  resetBackupRecovery,
+  restoreBackupState,
+  updateBackupStatus,
+  validateStoredRules,
+} from "./mcp-backups";
+import {
+  assertCors,
+  assertProxy,
+  cleanDevMappings,
+  cleanHeaderRules,
+  cleanPages,
+  parseRuleConfig,
+  updateJsoncArray,
+  type RuleConfig,
+} from "./mcp-rule-config";
 
 const NATIVE_HOST_NAME = "com.xswitch.mcp";
 const RECONNECT_DELAY_MS = 5_000;
-const MAX_MCP_BACKUPS = 10;
-const JSONC_FORMATTING_OPTIONS = {
-  insertSpaces: true,
-  tabSize: 2,
-  eol: "\n",
-};
 
 interface NativeRequest {
   type: "request";
@@ -39,150 +42,10 @@ interface NativeRequest {
   params?: unknown;
 }
 
-interface HeaderRule {
-  match: string;
-  request?: Record<string, string | null>;
-  response?: Record<string, string | null>;
-}
-
-interface RuleConfig {
-  proxy: Array<[string, string]>;
-  cors: string[];
-  dev: DevMapping[];
-  headers: HeaderRule[];
-  pages: string[];
-}
-
-interface McpBackup {
-  id: string;
-  created_at: string;
-  operation: string;
-  status: "pending" | "committed" | "recovered";
-  state: {
-    rules: RuleExport;
-    extension_enabled: boolean;
-    clear_cache_enabled: boolean;
-    cors_enabled: boolean;
-  };
-}
-
 let nativePort: chrome.runtime.Port | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 let bridgeWanted = false;
 let mutationQueue: Promise<void> = Promise.resolve();
-let recoveryPromise: Promise<void> | null = null;
-
-function getBackups(): Promise<McpBackup[]> {
-  return new Promise((resolve, reject) => {
-    chrome.storage.local.get(
-      { [MCP_BACKUPS_STORAGE_KEY]: [] },
-      (result: Record<string, unknown>) => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-          return;
-        }
-        const value = result[MCP_BACKUPS_STORAGE_KEY];
-        resolve(Array.isArray(value) ? (value as McpBackup[]) : []);
-      }
-    );
-  });
-}
-
-function setBackups(backups: McpBackup[]): Promise<void> {
-  return new Promise((resolve, reject) => {
-    chrome.storage.local.set(
-      { [MCP_BACKUPS_STORAGE_KEY]: backups.slice(0, MAX_MCP_BACKUPS) },
-      () => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-          return;
-        }
-        resolve();
-      }
-    );
-  });
-}
-
-async function captureBackup(operation: string): Promise<McpBackup> {
-  const [rules, enabled, options] = await Promise.all([
-    exportRules(),
-    getChecked(),
-    getOptions(),
-  ]);
-  const backup: McpBackup = {
-    id: crypto.randomUUID(),
-    created_at: new Date().toISOString(),
-    operation,
-    status: "pending",
-    state: {
-      rules,
-      extension_enabled: enabled !== Enabled.NO,
-      clear_cache_enabled: options.clearCacheEnabled !== Enabled.NO,
-      cors_enabled: options.corsEnabled !== Enabled.NO,
-    },
-  };
-  const backups = await getBackups();
-  await setBackups([backup, ...backups]);
-  return backup;
-}
-
-async function updateBackupStatus(
-  id: string,
-  status: McpBackup["status"]
-): Promise<void> {
-  const backups = await getBackups();
-  await setBackups(
-    backups.map((backup) => (backup.id === id ? { ...backup, status } : backup))
-  );
-}
-
-async function removeBackup(id: string): Promise<void> {
-  await setBackups((await getBackups()).filter((backup) => backup.id !== id));
-}
-
-async function restoreBackupState(backup: McpBackup): Promise<void> {
-  const options = await getOptions();
-  await importRules(backup.state.rules, "overwrite");
-  await setChecked(backup.state.extension_enabled);
-  await setOptions({
-    clearCacheEnabled: backup.state.clear_cache_enabled,
-    corsEnabled: backup.state.cors_enabled,
-    mcpEnabled: options.mcpEnabled !== Enabled.NO,
-  });
-}
-
-async function validateStoredRules(): Promise<void> {
-  const snapshot = await exportRules();
-  const ids = snapshot.items.map((item) => item.id);
-  if (!ids.includes("0")) throw new Error("写入后默认规则分组丢失");
-  if (new Set(ids).size !== ids.length) {
-    throw new Error("写入后规则分组 ID 重复");
-  }
-  for (const id of ids) {
-    if (typeof snapshot.rules[id] !== "string") {
-      throw new Error(`写入后规则分组缺少配置: ${id}`);
-    }
-  }
-}
-
-async function recoverPendingBackup(): Promise<void> {
-  const pending = (await getBackups()).find(
-    (backup) => backup.status === "pending"
-  );
-  if (!pending) return;
-  await restoreBackupState(pending);
-  await updateBackupStatus(pending.id, "recovered");
-}
-
-function ensureBackupRecovery(): Promise<void> {
-  if (!recoveryPromise) {
-    recoveryPromise = recoverPendingBackup().catch((error) => {
-      recoveryPromise = null;
-      throw error;
-    });
-  }
-  return recoveryPromise;
-}
 
 function hasNativeMessagingPermission(): Promise<boolean> {
   return new Promise((resolve) => {
@@ -193,162 +56,10 @@ function hasNativeMessagingPermission(): Promise<boolean> {
   });
 }
 
-function parseRuleConfig(jsonc: string): RuleConfig {
-  let parsed: unknown;
-  JSON_Parse(JSONC2JSON(jsonc || "{}"), (error, value) => {
-    if (!error) parsed = value;
-  });
-
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("规则 JSONC 无法解析，请先修正规则内容");
-  }
-
-  const value = parsed as Record<string, unknown>;
-  const proxy = value.proxy ?? [];
-  const cors = value.cors ?? [];
-  assertProxy(proxy);
-  assertCors(cors);
-  return {
-    proxy,
-    cors,
-    dev: cleanDevMappings(value.dev ?? []),
-    headers: cleanHeaderRules(value.headers ?? []),
-    pages: cleanPages(value.pages ?? []),
-  };
-}
-
-function updateJsoncArray(
-  jsonc: string,
-  property: "proxy" | "cors" | "dev" | "headers" | "pages",
-  value: Array<[string, string]> | string[] | DevMapping[] | HeaderRule[]
-): string {
-  const parsed = parse(jsonc, [], { allowTrailingComma: true }) as
-    | Record<string, unknown>
-    | undefined;
-  const current = parsed?.[property];
-  if (!Array.isArray(current)) {
-    const edits = modify(jsonc, [property], value, {
-      formattingOptions: JSONC_FORMATTING_OPTIONS,
-    });
-    const updated = applyEdits(jsonc, edits);
-    return updated.endsWith("\n") ? updated : `${updated}\n`;
-  }
-
-  let updated = jsonc;
-  const sharedLength = Math.min(current.length, value.length);
-  for (let index = 0; index < sharedLength; index += 1) {
-    updated = applyEdits(
-      updated,
-      modify(updated, [property, index], value[index], {
-        formattingOptions: JSONC_FORMATTING_OPTIONS,
-      })
-    );
-  }
-  for (let index = current.length - 1; index >= value.length; index -= 1) {
-    updated = applyEdits(
-      updated,
-      modify(updated, [property, index], undefined, {
-        formattingOptions: JSONC_FORMATTING_OPTIONS,
-      })
-    );
-  }
-  for (let index = sharedLength; index < value.length; index += 1) {
-    updated = applyEdits(
-      updated,
-      modify(updated, [property, index], value[index], {
-        formattingOptions: JSONC_FORMATTING_OPTIONS,
-        isArrayInsertion: true,
-      })
-    );
-  }
-  return updated.endsWith("\n") ? updated : `${updated}\n`;
-}
-
 function assertObject(value: unknown): asserts value is Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("params 必须是对象");
   }
-}
-
-function assertProxy(value: unknown): asserts value is Array<[string, string]> {
-  if (
-    !Array.isArray(value) ||
-    !value.every(
-      (item) =>
-        Array.isArray(item) &&
-        item.length === 2 &&
-        item.every((part) => typeof part === "string")
-    )
-  ) {
-    throw new Error("proxy 必须是由 [匹配字符串, 替换字符串] 组成的数组");
-  }
-}
-
-function assertCors(value: unknown): asserts value is string[] {
-  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
-    throw new Error("cors 必须是字符串数组");
-  }
-}
-
-/**
- * 校验 dev 映射并整理成写入规则文本的最小形态（只保留用户显式给出的可选项）。
- */
-function cleanDevMappings(value: unknown): DevMapping[] {
-  if (!Array.isArray(value)) {
-    throw new Error("dev 必须是由 { page, server } 对象组成的数组");
-  }
-  return value.map((item) => {
-    const normalized = normalizeDevMapping(item);
-    const mapping: DevMapping = {
-      page: normalized.page,
-      server: normalized.server,
-    };
-    if (normalized.entry !== DEFAULT_DEV_ENTRY) mapping.entry = normalized.entry;
-    if (normalized.styles !== DEFAULT_DEV_STYLES) {
-      mapping.styles = normalized.styles;
-    }
-    return mapping;
-  });
-}
-
-/**
- * 校验请求头规则，并只保留用户实际设置的部分。
- */
-function cleanHeaderRules(value: unknown): HeaderRule[] {
-  if (!Array.isArray(value)) {
-    throw new Error("headers 必须是由 { match, request, response } 对象组成的数组");
-  }
-  return value.map((item) => {
-    const normalized = normalizeHeaderRule(item);
-    const toMap = (operations: typeof normalized.request) =>
-      Object.fromEntries(
-        operations.map((operation) => [
-          operation.header,
-          operation.operation === "set" ? operation.value : null,
-        ])
-      );
-    const rule: HeaderRule = { match: normalized.match };
-    if (normalized.request.length > 0) rule.request = toMap(normalized.request);
-    if (normalized.response.length > 0) {
-      rule.response = toMap(normalized.response);
-    }
-    return rule;
-  });
-}
-
-/**
- * 校验 pages：每一项都必须能解析出域名，否则直接报错而不是悄悄丢弃。
- */
-function cleanPages(value: unknown): string[] {
-  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
-    throw new Error("pages 必须是域名字符串数组");
-  }
-  value.forEach((item) => {
-    if (resolvePageHosts([item])?.length !== 1) {
-      throw new Error(`pages 里的域名不合法: ${item}`);
-    }
-  });
-  return value as string[];
 }
 
 function nextGroupId(snapshot: RuleExport): string {
@@ -691,7 +402,7 @@ async function runProtectedMutation(
       await restoreBackupState(backup);
       await removeBackup(backup.id);
     } catch (rollbackError) {
-      recoveryPromise = null;
+      resetBackupRecovery();
       const rollbackMessage =
         rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
       throw new Error(

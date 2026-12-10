@@ -18,10 +18,12 @@ import { BadgeText, Enabled, IconBackgroundColor } from "./enums";
 import { ChromeStorageManager, getChecked } from "./chrome-storage";
 import {
   createRequestMatcher,
-  updateDeclarativeNetRequestRules,
-  isDeclarativeNetRequestAvailable,
   type GroupConfig,
 } from "./declarative-net-request";
+import {
+  isDeclarativeNetRequestAvailable,
+  updateDeclarativeNetRequestRules,
+} from "./dynamic-rules";
 import { setMcpBridgeEnabled } from "./mcp-bridge";
 import {
   getLastRuleApplyResult,
