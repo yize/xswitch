@@ -1,5 +1,5 @@
 import { defineManifest } from "@crxjs/vite-plugin";
-import pkg from "./package.json";
+import pkg from "./package.json" with { type: "json" };
 
 // XSwitch Manifest V3 定义。CRXJS 会据此生成最终 manifest.json，
 // 并把下面指向源码的 html/ts 入口改写成构建产物路径。
