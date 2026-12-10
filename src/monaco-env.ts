@@ -3,6 +3,9 @@
 // XSwitch 只用到 JSON 编辑，所需仅内核编辑器 + JSON 校验/补全/格式化。
 // monaco-editor 0.58 起通过 package exports 暴露 "monaco-editor/<esm/vs 下的路径>"。
 import * as monaco from "monaco-editor/editor/editor.api";
+// 0.58 起编辑器功能（补全、查找、折叠、悬浮提示、右键菜单、格式化等）不再随
+// editor.api 一起加载，要单独导入；这里只含编辑器功能，不含其他语言。
+import "monaco-editor/features/register.all";
 // 瘦身构建不会把 jsonDefaults 挂到 monaco.languages.json，要从 JSON 语言模块
 // 直接取；导入它同时完成 JSON 语言的注册。
 import { jsonDefaults } from "monaco-editor/languages/features/json/register";
