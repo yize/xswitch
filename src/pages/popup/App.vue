@@ -20,12 +20,7 @@ import {
   FORMAT_DOCUMENT_CMD,
   KEY_CODE_S,
   KEY_DOWN,
-  LANGUAGE_JSON,
   PLATFORM_MAC,
-  RULE,
-  RULE_COMPLETION,
-  DEV,
-  DEV_COMPLETION,
   POPUP_HTML_PATH,
   HELP_URL,
   DEFAULT_DUP_DATA,
@@ -46,48 +41,23 @@ import {
   exportRules,
   importRules,
   isValidRuleExport,
+  type ConfigItem,
 } from "@/chrome-storage";
 import { getEditorConfig } from "@/editor-config";
-
-interface RuleItem {
-  id: string;
-  name: string;
-  active: boolean;
-}
-
-interface RuleProblem {
-  kind: "proxy" | "cors" | "dev" | "headers" | "pages";
-  group?: string;
-  index: number;
-  pattern?: string;
-  reason: string;
-}
-
-interface RuleStatus {
-  ok: boolean;
-  ruleCount: number;
-  skipped: RuleProblem[];
-  error?: string;
-}
-
-const RULE_KIND_LABEL: Record<RuleProblem["kind"], string> = {
-  proxy: "转发规则",
-  cors: "CORS 规则",
-  dev: "dev 映射",
-  headers: "请求头规则",
-  pages: "pages",
-};
+import { registerRuleCompletion } from "@/rule-completion";
+import { describeRuleProblems } from "@/rule-problems";
+import type { RuleApplyResult } from "@/rule-status";
 
 const checked = ref(true);
 // 正在重命名的分组 id 及输入框内容
 const renamingId = ref("");
 const renameValue = ref("");
 // 后台最近一次应用规则的结果，用于提示哪些规则没有生效
-const ruleStatus = ref<RuleStatus | null>(null);
+const ruleStatus = ref<RuleApplyResult | null>(null);
 const dragoverKey = ref("");
 const editKeyForUI = ref("0");
 const newItem = ref("");
-const items = ref<RuleItem[]>([]);
+const items = ref<ConfigItem[]>([]);
 // 是否已在独立标签页中打开：popup 弹窗里 getCurrent 返回 undefined，
 // 标签页里返回 tab 对象。用于在标签页中隐藏「新标页打开」按钮。
 const isInTab = ref(false);
@@ -127,88 +97,9 @@ function preventSave(e: KeyboardEvent) {
   }
 }
 
-function registerCompletion() {
-  completionProvider = monaco.languages.registerCompletionItemProvider(
-    LANGUAGE_JSON,
-    {
-      provideCompletionItems(
-        model: monaco.editor.ITextModel,
-        position: monaco.Position
-      ) {
-        const word = model.getWordUntilPosition(position);
-        const range = {
-          startLineNumber: position.lineNumber,
-          endLineNumber: position.lineNumber,
-          startColumn: word.startColumn,
-          endColumn: word.endColumn,
-        };
-
-        const extraItems: monaco.languages.CompletionItem[] = [
-          {
-            label: RULE,
-            kind: monaco.languages.CompletionItemKind.Method,
-            insertText: RULE_COMPLETION,
-            insertTextRules:
-              monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
-            range,
-          },
-          {
-            label: DEV,
-            kind: monaco.languages.CompletionItemKind.Method,
-            detail: "把线上页面映射到本地 dev server",
-            insertText: DEV_COMPLETION,
-            insertTextRules:
-              monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
-            range,
-          },
-        ];
-
-        // getUrls 是异步消息，返回 Promise 让补全真正拿到历史 URL
-        return new Promise<monaco.languages.CompletionList>((resolve) => {
-          try {
-            chrome.runtime.sendMessage(
-              { action: "getUrls" },
-              (response: { urls?: string[] }) => {
-                const textArr: monaco.languages.CompletionItem[] = [];
-                if (response && response.urls) {
-                  response.urls.forEach((item) => {
-                    if (item) {
-                      textArr.push({
-                        label: item,
-                        kind: monaco.languages.CompletionItemKind.Text,
-                        insertText: item,
-                        range,
-                      });
-                    }
-                  });
-                }
-                resolve({ suggestions: [...textArr, ...extraItems] });
-              }
-            );
-          } catch {
-            resolve({ suggestions: extraItems });
-          }
-        });
-      },
-    }
-  );
-}
-
-const ruleProblems = computed<string[]>(() => {
-  const status = ruleStatus.value;
-  if (!status) return [];
-  if (!status.ok) {
-    return [`全部规则未能生效：${status.error || "未知错误"}`];
-  }
-  return status.skipped.map((problem) => {
-    const group = items.value.find((item) => item.id === problem.group);
-    const where = group ? `「${group.name}」` : "";
-    const label = RULE_KIND_LABEL[problem.kind] || problem.kind;
-    const position = problem.kind === "pages" ? "" : `第 ${problem.index + 1} 条`;
-    const pattern = problem.pattern ? `（${problem.pattern}）` : "";
-    return `${where}${position}${label}${pattern}：${problem.reason}`;
-  });
-});
+const ruleProblems = computed<string[]>(() =>
+  describeRuleProblems(ruleStatus.value, items.value)
+);
 
 let ruleStatusTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -216,7 +107,7 @@ function refreshRuleStatus() {
   try {
     chrome.runtime.sendMessage(
       { action: "getRuleStatus" },
-      (response: { status?: RuleStatus | null }) => {
+      (response: { status?: RuleApplyResult | null }) => {
         void chrome.runtime.lastError;
         ruleStatus.value = response?.status ?? null;
       }
@@ -236,7 +127,7 @@ function handleFormat() {
   editor?.getAction(FORMAT_DOCUMENT_CMD)?.run();
 }
 
-function startRename(item: RuleItem) {
+function startRename(item: ConfigItem) {
   renamingId.value = item.id;
   renameValue.value = item.name;
 }
@@ -524,7 +415,7 @@ onMounted(async () => {
     });
     saveConfig(editor.getValue(), editingKey);
 
-    registerCompletion();
+    completionProvider = registerRuleCompletion();
 
     editor.onDidChangeModelContent(() => {
       if (editor) saveConfig(editor.getValue(), editingKey);
