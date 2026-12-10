@@ -8,7 +8,7 @@
 
 ## XSwitch
 
-[![Chrome version][badge-cws]][link-cws] [![Chrome version][badge-cws-count]][link-cws] [![Build Status][badge-travis]][link-travis] [![Coverage Status][badge-coverage]][link-coverage] [![license][badge-license]][link-xswitch]
+[![Chrome version][badge-cws]][link-cws] [![Chrome version][badge-cws-count]][link-cws] [![CI][badge-ci]][link-ci] [![license][badge-license]][link-xswitch]
 
 A [Chrome Extension][link-cws] for redirecting/forwarding request urls.
 
@@ -143,7 +143,7 @@ Type `dev` in the editor to insert the snippet. Start the dev server and reload 
 Each mapping:
 
 - replaces the deployed entry script with a loader that replays the module scripts of the dev server's `index.html` in order (HMR client, framework preamble, app entry), so it is framework-agnostic
-- blocks the deployed stylesheets so they do not stack with local styles
+- replaces the deployed stylesheets with an empty one so they do not stack with local styles
 - forwards dev-only paths such as `/src`, `/@vite` and `/node_modules` on the live origin to the dev server
 - adds CORS headers to dev server responses (for that page only)
 - removes the page's `Content-Security-Policy` response header
@@ -153,7 +153,7 @@ Optional fields:
 | Field | Meaning | Default |
 | --- | --- | --- |
 | `entry` | Path regex (starting with `/`) of the deployed entry script | `.js` files in any `assets/` directory |
-| `styles` | Path regex of deployed stylesheets to block | `.css` files in any `assets/` directory |
+| `styles` | Path regex of deployed stylesheets to replace with an empty one | `.css` files in any `assets/` directory |
 
 Notes:
 
@@ -181,6 +181,8 @@ MCP is enabled by default and can be disconnected from the settings page at any 
 
 Write responses include `rule_status`: whether the browser actually accepted the rules, how many are active, and which rules were skipped and why (for example an unsupported regex). If the browser rejects the whole rule set, the write is rolled back and an error is returned.
 
+Only one AI session can be connected to XSwitch at a time. A second session's MCP server exits with an error on startup; close the first session (or stop its xswitch MCP server) and reconnect.
+
 Every MCP write saves a complete snapshot in the extension before changing data. Failed writes or validation are rolled back automatically, while the 10 most recent successful snapshots are retained. Backup contents are never returned by the listing tool or sent off the local machine.
 
 Developers can still install or remove the native bridge manually:
@@ -200,10 +202,8 @@ Requirements: macOS or Linux and Node.js 20+. Pass `--browser edge` or `--browse
 [link-xswitch]: https://github.com/yize/xswitch
 [link-cws]: https://chrome.google.com/webstore/detail/xswitch/idkjhjggpffolpidfkikidcokdkdaogg
 [link-me]: https://github.com/Microsoft/monaco-editor
-[link-travis]: https://travis-ci.org/yize/xswitch
-[link-coverage]: https://coveralls.io/github/yize/xswitch?branch=master
-[badge-travis]: https://travis-ci.org/yize/xswitch.svg?branch=master
-[badge-coverage]: https://coveralls.io/repos/github/yize/xswitch/badge.svg?branch=master
+[link-ci]: https://github.com/yize/xswitch/actions/workflows/ci.yml
+[badge-ci]: https://github.com/yize/xswitch/actions/workflows/ci.yml/badge.svg
 [badge-license]: https://img.shields.io/github/license/yize/xswitch.svg
 [badge-cws]: https://img.shields.io/chrome-web-store/v/idkjhjggpffolpidfkikidcokdkdaogg.svg?label=chrome
 [badge-cws-count]: https://img.shields.io/chrome-web-store/users/idkjhjggpffolpidfkikidcokdkdaogg.svg

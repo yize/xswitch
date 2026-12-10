@@ -32,7 +32,7 @@ const setupPrompt = computed(() => `请帮我在这台电脑上完整安装并�
 2. 优先执行：npx --yes xswitch-mcp@latest install --extension-id ${extensionId}
 3. 如果 npm 包尚未发布或不可用，请将官方仓库 clone 到临时目录，安装依赖后运行 npm run mcp:install-host -- --extension-id ${extensionId}。安装器会把运行时复制到 ~/.xswitch，完成后删除临时目录。
 4. 根据安装器输出的稳定 server.js 路径，把名为 xswitch 的 stdio MCP 添加到你当前所在的 AI 客户端。Codex 优先使用 codex mcp add xswitch -- <node路径> <server.js路径>；其他客户端请修改其对应 MCP 配置。若已存在 xswitch 配置，请安全更新，不要影响其他 MCP。
-5. 验证 Native Host 的 allowed_origins 与上述扩展 ID 一致，并确认 MCP 暴露 get_xswitch_state、upsert_xswitch_rule_group、delete_xswitch_rule_group、set_xswitch_enabled、set_xswitch_options、list_xswitch_backups、restore_xswitch_backup 这 7 个工具。
+5. 验证 Native Host 的 allowed_origins 与上述扩展 ID 一致，并确认 MCP 暴露 get_xswitch_state、upsert_xswitch_rule_group、map_xswitch_dev_server、delete_xswitch_rule_group、set_xswitch_enabled、set_xswitch_options、list_xswitch_backups、restore_xswitch_backup 这 8 个工具。如果缺少 map_xswitch_dev_server，说明本机桥接是旧版，请重新执行第 2 步升级。
 6. 本次只完成安装与验证，不要修改任何 XSwitch 规则。
 
 遇到可以自行修复的问题请直接处理。只有需要系统授权、覆盖不明配置，或 AI 客户端必须重启才能载入 MCP 时才询问我；若只需重启，请在最后仅告诉我这一个动作。`);

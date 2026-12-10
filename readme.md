@@ -8,7 +8,7 @@
 
 ## XSwitch
 
-[![Chrome version][badge-cws]][link-cws] [![Chrome version][badge-cws-count]][link-cws] [![Build Status][badge-travis]][link-travis] [![Coverage Status][badge-coverage]][link-coverage] [![license][badge-license]][link-xswitch]
+[![Chrome version][badge-cws]][link-cws] [![Chrome version][badge-cws-count]][link-cws] [![CI][badge-ci]][link-ci] [![license][badge-license]][link-xswitch]
 
 一个用来做请求链接转发的 [Chrome 浏览器插件][link-cws]，因为采用的是浏览器原生 `API`，安全性和性能能得到保障。
 
@@ -74,6 +74,13 @@
   ]
 }
 ```
+
+按上面的规则：
+
+- 访问 [https://alinw.alicdn.com/platform/daily-test/isDaily.js](https://alinw.alicdn.com/platform/daily-test/isDaily.js)
+- 最终, 你的 URL 会被改写成 [https://<b>g.alicdn.com</b>/platform/daily-test/isDaily.<b>json</b>](https://g.alicdn.com/platform/daily-test/isDaily.json)
+
+更多说明：[https://yuque.com/jiushen/blog/xswitch-readme](https://yuque.com/jiushen/blog/xswitch-readme)
 
 ## 请求头
 
@@ -144,7 +151,7 @@
 一条映射会自动完成这些事：
 
 - 把线上入口脚本换成加载器，按顺序重放 dev server `index.html` 里的模块脚本（HMR 客户端、框架预置脚本、应用入口），因此不依赖具体框架
-- 屏蔽线上样式表，避免和本地样式叠加
+- 把线上样式表换成空样式表，避免和本地样式叠加
 - 把线上域名下的 `/src`、`/@vite`、`/node_modules` 等开发路径转到 dev server
 - 为 dev server 的响应补上 CORS 头（仅对该页面生效）
 - 去掉该页面的 `Content-Security-Policy` 响应头
@@ -154,7 +161,7 @@
 | 字段 | 说明 | 默认 |
 | --- | --- | --- |
 | `entry` | 线上入口脚本的路径正则（以 `/` 开头） | 任意 `assets/` 目录下的 `.js` |
-| `styles` | 需要屏蔽的线上样式表路径正则 | 任意 `assets/` 目录下的 `.css` |
+| `styles` | 需要换成空样式表的线上样式表路径正则 | 任意 `assets/` 目录下的 `.css` |
 
 注意：
 
@@ -182,6 +189,8 @@ MCP 默认开启，可在设置页随时断开。它提供以下工具：
 
 写操作的返回值带有 `rule_status`：规则是否真的被浏览器接受、当前生效的规则条数，以及被跳过的规则和原因（例如使用了浏览器不支持的正则写法）。整批规则被浏览器拒绝时，写入会自动回滚并返回错误。
 
+同一时间只能有一个 AI 会话连接 XSwitch。第二个会话启动 MCP 服务时会报错退出，需要先关闭前一个会话（或停掉它的 xswitch MCP 服务）再重连。
+
 所有 MCP 写操作都会先在扩展本地保存完整快照。写入或校验失败时会自动恢复；成功写入后保留最近 10 份历史。备份内容不会通过列表工具返回，也不会离开本机。
 
 开发者仍可手动安装或卸载本机桥接：
@@ -194,11 +203,6 @@ npm run mcp:install-host -- --uninstall
 
 要求：macOS 或 Linux、Node.js 20+。Edge 或 Chromium 用户可额外传入 `--browser edge` 或 `--browser chromium`。
 
-更多说明：[https://yuque.com/jiushen/blog/xswitch-readme](https://yuque.com/jiushen/blog/xswitch-readme)
-
-- 访问 [https://alinw.alicdn.com/platform/daily-test/isDaily.js](https://alinw.alicdn.com/platform/daily-test/isDaily.js)
-- 最终, 你的 URL 会被改写成 [https://<b>g.alicdn.com</b>/platform/daily-test/isDaily.<b>json</b>](https://g.alicdn.com/platform/daily-test/isDaily.json)
-
 ## License
 
 [MIT](https://opensource.org/licenses/MIT) © [yize.shc](https://www.yuque.com/jiushen)
@@ -206,10 +210,8 @@ npm run mcp:install-host -- --uninstall
 [link-xswitch]: https://github.com/yize/xswitch
 [link-cws]: https://chrome.google.com/webstore/detail/xswitch/idkjhjggpffolpidfkikidcokdkdaogg
 [link-me]: https://github.com/Microsoft/monaco-editor
-[link-travis]: https://travis-ci.org/yize/xswitch
-[link-coverage]: https://coveralls.io/github/yize/xswitch?branch=master
-[badge-travis]: https://travis-ci.org/yize/xswitch.svg?branch=master
-[badge-coverage]: https://coveralls.io/repos/github/yize/xswitch/badge.svg?branch=master
+[link-ci]: https://github.com/yize/xswitch/actions/workflows/ci.yml
+[badge-ci]: https://github.com/yize/xswitch/actions/workflows/ci.yml/badge.svg
 [badge-license]: https://img.shields.io/github/license/yize/xswitch.svg
 [badge-cws]: https://img.shields.io/chrome-web-store/v/idkjhjggpffolpidfkikidcokdkdaogg.svg?label=chrome
 [badge-cws-count]: https://img.shields.io/chrome-web-store/users/idkjhjggpffolpidfkikidcokdkdaogg.svg
