@@ -12,12 +12,17 @@ import {
 const RETRY_DELAY_MS = 1_000;
 const socketPath = getSocketPath();
 const nativeDecoder = new NativeMessageDecoder();
+/** @type {net.Socket | null} */
 let socket = null;
+/** @type {NodeJS.Timeout | null} */
 let reconnectTimer = null;
+/** @type {unknown[]} */
 let queuedMessages = [];
+/** @type {unknown} */
 let helloMessage = null;
 let stopped = false;
 
+/** @param {string} message */
 function log(message) {
   process.stderr.write(`[xswitch-native-host] ${message}\n`);
 }

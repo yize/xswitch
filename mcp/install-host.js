@@ -12,7 +12,11 @@ const RUNTIME_DIRECTORY = path.join(INSTALL_DIRECTORY, "runtime");
 const NATIVE_HOST_SCRIPT = path.join(RUNTIME_DIRECTORY, "native-host.js");
 const MCP_SERVER_SCRIPT = path.join(RUNTIME_DIRECTORY, "server.js");
 
+/** @param {string[]} argv */
 function parseArgs(argv) {
+  /**
+   * @type {{ browser: string, extensionId: string | undefined, userDataDir: string | undefined, uninstall: boolean }}
+   */
   const options = {
     browser: "chrome",
     extensionId: undefined,
@@ -60,6 +64,10 @@ Examples:
   return options;
 }
 
+/**
+ * @param {string} browser
+ * @param {string | undefined} userDataDir
+ */
 function manifestLocation(browser, userDataDir) {
   if (process.env.XSWITCH_MCP_MANIFEST_PATH) {
     return path.resolve(process.env.XSWITCH_MCP_MANIFEST_PATH);
@@ -74,6 +82,7 @@ function manifestLocation(browser, userDataDir) {
     );
   }
   if (process.platform === "darwin") {
+    /** @type {Record<string, string>} */
     const folders = {
       chrome: "Google/Chrome",
       chromium: "Chromium",
@@ -88,6 +97,7 @@ function manifestLocation(browser, userDataDir) {
     );
   }
   if (process.platform === "linux") {
+    /** @type {Record<string, string>} */
     const folders = {
       chrome: "google-chrome",
       chromium: "chromium",
@@ -106,6 +116,7 @@ function manifestLocation(browser, userDataDir) {
   );
 }
 
+/** @param {string} value */
 function shellQuote(value) {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }

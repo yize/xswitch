@@ -8,16 +8,36 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { getSocketPath, SOCKET_DIRECTORY } from "./ipc.js";
 import { encodeJsonLine, JsonLineDecoder } from "./protocol.js";
+import packageJson from "./package.json" with { type: "json" };
+
+/** @typedef {import("@modelcontextprotocol/sdk/types.js").CallToolResult} CallToolResult */
+/**
+ * @typedef {object} PendingRequest
+ * @property {(value: unknown) => void} resolve
+ * @property {(error: Error) => void} reject
+ * @property {NodeJS.Timeout} timer
+ */
+/**
+ * @typedef {object} ConnectionWaiter
+ * @property {(socket: net.Socket) => void} resolve
+ * @property {(error: Error) => void} reject
+ * @property {NodeJS.Timeout | undefined} timer
+ */
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const CONNECTION_TIMEOUT_MS = 5_000;
 const socketPath = getSocketPath();
 
 class ExtensionBridge {
+  /** @type {net.Server | null} */
   server = null;
+  /** @type {net.Socket | null} */
   socket = null;
+  /** @type {string | null} */
   extensionVersion = null;
+  /** @type {Map<string, PendingRequest>} */
   pending = new Map();
+  /** @type {Set<ConnectionWaiter>} */
   connectionWaiters = new Set();
 
   async listen() {
@@ -27,14 +47,17 @@ class ExtensionBridge {
       await this.#removeStaleSocket();
     }
 
-    this.server = net.createServer((socket) => this.#accept(socket));
-    await new Promise((resolve, reject) => {
-      this.server.once("error", reject);
-      this.server.listen(socketPath, () => {
-        this.server.off("error", reject);
-        resolve();
-      });
-    });
+    const server = net.createServer((socket) => this.#accept(socket));
+    this.server = server;
+    await /** @type {Promise<void>} */ (
+      new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(socketPath, () => {
+          server.off("error", reject);
+          resolve();
+        });
+      })
+    );
     if (process.platform !== "win32") fs.chmodSync(socketPath, 0o600);
   }
 
@@ -64,6 +87,7 @@ class ExtensionBridge {
     fs.unlinkSync(socketPath);
   }
 
+  /** @param {net.Socket} socket */
   #accept(socket) {
     if (this.socket && !this.socket.destroyed) this.socket.destroy();
     this.socket = socket;
@@ -85,6 +109,7 @@ class ExtensionBridge {
     });
   }
 
+  /** @param {any} message 扩展发来的 JSON 消息，结构由扩展决定 */
   #handleMessage(message) {
     if (message?.type === "hello") {
       this.extensionVersion = message.extension_version || "unknown";
@@ -100,6 +125,7 @@ class ExtensionBridge {
     else request.resolve(message.result);
   }
 
+  /** @param {Error} error */
   #rejectPending(error) {
     for (const request of this.pending.values()) {
       clearTimeout(request.timer);
@@ -117,6 +143,7 @@ class ExtensionBridge {
     this.connectionWaiters.clear();
   }
 
+  /** @param {Error} error */
   #rejectConnectionWaiters(error) {
     for (const waiter of this.connectionWaiters) {
       clearTimeout(waiter.timer);
@@ -125,12 +152,14 @@ class ExtensionBridge {
     this.connectionWaiters.clear();
   }
 
+  /** @returns {Promise<net.Socket>} */
   #waitForConnection() {
     if (this.socket && !this.socket.destroyed && this.extensionVersion) {
       return Promise.resolve(this.socket);
     }
     return new Promise((resolve, reject) => {
-      const waiter = { resolve, reject, timer: null };
+      /** @type {ConnectionWaiter} */
+      const waiter = { resolve, reject, timer: undefined };
       waiter.timer = setTimeout(() => {
         this.connectionWaiters.delete(waiter);
         reject(
@@ -143,6 +172,11 @@ class ExtensionBridge {
     });
   }
 
+  /**
+   * @param {string} method
+   * @param {unknown} [params]
+   * @returns {Promise<unknown>}
+   */
   async call(method, params = {}) {
     const socket = await this.#waitForConnection();
     if (socket.destroyed) throw new Error("XSwitch extension disconnected");
@@ -164,8 +198,9 @@ class ExtensionBridge {
     // 只清理自己创建的 socket。启动失败（例如另一个会话的服务已在监听）时
     // 这里不能删文件，否则会把正在工作的那个服务的 socket 一并删掉。
     const ownsSocket = Boolean(this.server?.listening);
-    if (this.server) {
-      await new Promise((resolve) => this.server.close(resolve));
+    const server = this.server;
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
     }
     if (ownsSocket && process.platform !== "win32" && fs.existsSync(socketPath)) {
       fs.unlinkSync(socketPath);
@@ -174,14 +209,24 @@ class ExtensionBridge {
 }
 
 const bridge = new ExtensionBridge();
-const mcp = new McpServer({ name: "xswitch", version: "1.1.0" });
+const mcp = new McpServer({ name: "xswitch", version: packageJson.version });
 
+/**
+ * @param {unknown} value
+ * @returns {CallToolResult}
+ */
 function result(value) {
   return {
     content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
   };
 }
 
+/**
+ * 把业务函数包成 MCP 工具回调：结果转成 JSON 文本，异常转成 isError 结果。
+ * @template T
+ * @param {(input: T) => unknown} handler
+ * @returns {(input: T) => Promise<CallToolResult>}
+ */
 function tool(handler) {
   return async (input) => {
     try {
@@ -297,7 +342,7 @@ mcp.registerTool(
   {
     title: "Run a local dev server on a live page",
     description:
-      "Make a deployed page load its front-end code from a local dev server (Vite and similar), so local edits show up on the real origin with real cookies and data, including hot module reload, without deploying. XSwitch swaps the page's entry script for a loader that replays the dev server's index.html module scripts, blocks the deployed stylesheets, forwards dev-only asset paths, adds CORS headers for the dev server, and strips the page's Content-Security-Policy header. One mapping per page origin; calling again updates it. After enabling, reload the page and check window.__xswitch_dev__.status in the page ('ready' or 'error'). Only front-end assets are replaced; server-rendered HTML and backend behaviour still come from the deployed site.",
+      "Make a deployed page load its front-end code from a local dev server (Vite and similar), so local edits show up on the real origin with real cookies and data, including hot module reload, without deploying. XSwitch swaps the page's entry script for a loader that replays the dev server's index.html module scripts, replaces the deployed stylesheets with an empty one, forwards dev-only asset paths, adds CORS headers for the dev server, and strips the page's Content-Security-Policy header. One mapping per page origin; calling again updates it. After enabling, reload the page and check window.__xswitch_dev__.status in the page ('ready' or 'error'). Only front-end assets are replaced; server-rendered HTML and backend behaviour still come from the deployed site.",
     inputSchema: {
       page: z
         .string()
@@ -317,7 +362,7 @@ mcp.registerTool(
         .string()
         .optional()
         .describe(
-          "RE2 path regex (starting with /) for deployed stylesheets to block. Default matches .css files in any assets/ directory."
+          "RE2 path regex (starting with /) for deployed stylesheets to replace with an empty one. Default matches .css files in any assets/ directory."
         ),
       enabled: z
         .boolean()

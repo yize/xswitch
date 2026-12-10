@@ -2,6 +2,11 @@ import { StringDecoder } from "node:string_decoder";
 
 const MAX_MESSAGE_BYTES = 1024 * 1024;
 
+/**
+ * Chrome Native Messaging 帧：4 字节小端长度 + UTF-8 JSON。
+ * @param {unknown} value
+ * @returns {Buffer}
+ */
 export function encodeNativeMessage(value) {
   const body = Buffer.from(JSON.stringify(value), "utf8");
   if (body.length > MAX_MESSAGE_BYTES) {
@@ -15,6 +20,10 @@ export function encodeNativeMessage(value) {
 export class NativeMessageDecoder {
   #buffer = Buffer.alloc(0);
 
+  /**
+   * @param {Buffer} chunk
+   * @returns {any[]} 已解出的完整消息
+   */
   push(chunk) {
     this.#buffer = Buffer.concat([this.#buffer, chunk]);
     const messages = [];
@@ -32,6 +41,11 @@ export class NativeMessageDecoder {
   }
 }
 
+/**
+ * 本地 socket 上的消息格式：每行一个 JSON。
+ * @param {unknown} value
+ * @returns {string}
+ */
 export function encodeJsonLine(value) {
   const line = `${JSON.stringify(value)}\n`;
   if (Buffer.byteLength(line, "utf8") > MAX_MESSAGE_BYTES) {
@@ -44,6 +58,10 @@ export class JsonLineDecoder {
   #buffer = "";
   #decoder = new StringDecoder("utf8");
 
+  /**
+   * @param {Buffer | string} chunk
+   * @returns {any[]} 已解出的完整消息
+   */
   push(chunk) {
     this.#buffer +=
       typeof chunk === "string" ? chunk : this.#decoder.write(chunk);

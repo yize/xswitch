@@ -9,6 +9,7 @@ import {
   encodeJsonLine,
   JsonLineDecoder,
 } from "../mcp/protocol.js";
+import mcpPackage from "../mcp/package.json";
 
 const cleanup: Array<() => Promise<void> | void> = [];
 
@@ -51,6 +52,10 @@ describe("XSwitch MCP server", () => {
       });
       await client.connect(transport);
       cleanup.push(() => client.close());
+      expect(client.getServerVersion()).toMatchObject({
+        name: "xswitch",
+        version: mcpPackage.version,
+      });
 
       await waitForSocket(socketPath);
       const earlyResponsePromise = client.callTool({
