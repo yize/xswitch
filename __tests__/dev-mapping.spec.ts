@@ -1,6 +1,7 @@
 import {
   DEFAULT_DEV_ENTRY,
   DEFAULT_DEV_STYLES,
+  DEV_EMPTY_STYLESHEET_URL,
   buildDevLoaderSource,
   buildDevLoaderUrl,
   generateDevRules,
@@ -80,8 +81,11 @@ describe("generateDevRules", () => {
     expect(matches(entry, "https://other.example.com/assets/index-abc.js")).toBe(false);
   });
 
-  test("blocks deployed stylesheets", () => {
-    expect(styles.action.type).toBe("block");
+  test("replaces deployed stylesheets with an empty one instead of blocking them", () => {
+    // block 会在页面控制台留下 net::ERR_BLOCKED_BY_CLIENT，并让 <link> 触发 error
+    expect(styles.action.type).toBe("redirect");
+    expect(styles.action.redirect?.url).toBe(DEV_EMPTY_STYLESHEET_URL);
+    expect(DEV_EMPTY_STYLESHEET_URL.startsWith("data:text/css")).toBe(true);
     expect(styles.condition.resourceTypes).toEqual(["stylesheet"]);
     expect(matches(styles, "https://app.example.com/assets/index-abc.css")).toBe(true);
     expect(matches(styles, "https://app.example.com/assets/index-abc.js")).toBe(false);

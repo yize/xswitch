@@ -4,7 +4,7 @@
  *
  * 一条映射会展开成 5 条 declarativeNetRequest 规则：
  *  1. 线上入口脚本 → 加载器（重放 dev server index.html 里的模块脚本）
- *  2. 屏蔽线上样式表（否则会与 dev 注入的样式叠加）
+ *  2. 线上样式表 → 空样式表（否则会与 dev 注入的样式叠加）
  *  3. 线上域名下的 dev 路径（/src、/@vite、/node_modules…）→ dev server
  *  4. dev server 的响应补 CORS 头（覆盖所有资源类型，仅对该页面生效）
  *  5. 去掉线上页面的 CSP 响应头（否则 localhost 脚本会被拦截）
@@ -17,7 +17,7 @@ export interface DevMapping {
   server: string;
   /** 线上入口脚本的路径正则（相对 origin，以 / 开头） */
   entry?: string;
-  /** 需要屏蔽的线上样式表路径正则（相对 origin，以 / 开头） */
+  /** 需要换成空样式表的线上样式表路径正则（相对 origin，以 / 开头） */
   styles?: string;
 }
 
@@ -177,6 +177,15 @@ export function buildDevLoaderSource(serverUrl: string): string {
   ].join("");
 }
 
+/**
+ * 线上样式表的替身：一张空样式表。
+ * 用重定向而不是 block，页面里就不会出现 net::ERR_BLOCKED_BY_CLIENT 报错，
+ * <link> 的 load 事件也照常触发（block 触发的是 error）。
+ */
+export const DEV_EMPTY_STYLESHEET_URL =
+  "data:text/css;charset=utf-8," +
+  encodeURIComponent("/* XSwitch: 线上样式表已由本地 dev server 接管 */");
+
 export function buildDevLoaderUrl(serverUrl: string): string {
   return (
     "data:text/javascript;charset=utf-8," +
@@ -225,7 +234,10 @@ export function generateDevRules(
       {
         id: base + 1,
         priority: 2,
-        action: { type: "block" },
+        action: {
+          type: "redirect",
+          redirect: { url: DEV_EMPTY_STYLESHEET_URL },
+        },
         condition: {
           regexFilter: pageRe + m.styles,
           resourceTypes: ["stylesheet"],
