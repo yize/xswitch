@@ -262,21 +262,17 @@ function setBadgeAndBackgroundColor(
   text: string | number,
   color: string
 ): void {
-  // 兼容 Manifest V3: browserAction -> action
-  const action = (chrome as any).action || (chrome as any).browserAction;
-  action.setBadgeText({
+  chrome.action.setBadgeText({
     text: EMPTY_STRING + text,
   });
-  action.setBadgeBackgroundColor({
+  chrome.action.setBadgeBackgroundColor({
     color,
   });
 }
 
 function setActionIcon(enabled: boolean): void {
-  // 兼容 Manifest V3: browserAction -> action
-  const action = (chrome as any).action || (chrome as any).browserAction;
   try {
-    action.setIcon({ path: enabled ? BLUE_ICON_PATH : GREY_ICON_PATH });
+    chrome.action.setIcon({ path: enabled ? BLUE_ICON_PATH : GREY_ICON_PATH });
   } catch {
     // 忽略设置图标失败
   }
@@ -295,9 +291,8 @@ function countActiveRules(): number {
 }
 
 function setActionTitle(title: string): void {
-  const action = (chrome as any).action || (chrome as any).browserAction;
   try {
-    action.setTitle({ title });
+    chrome.action.setTitle({ title });
   } catch {
     // 忽略设置标题失败
   }
@@ -373,10 +368,10 @@ function clearCache(): void {
 }
 
 try {
-  const webRequest = (chrome as any).webRequest;
-  if (webRequest && webRequest.onBeforeRequest) {
-    webRequest.onBeforeRequest.addListener(
-      (details: { url: string }) => {
+  if (chrome.webRequest?.onBeforeRequest) {
+    chrome.webRequest.onBeforeRequest.addListener(
+      // 只观察请求、不拦截，所以不返回 BlockingResponse
+      (details): undefined => {
         recordUrl(details.url);
         if (
           isEnabled() &&

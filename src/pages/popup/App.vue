@@ -266,7 +266,7 @@ function setEditorValue(value: string) {
 async function setEditingKeyHandler(id: string) {
   editingKey = id;
   const config = await getConfig(id);
-  setEditorValue((config as any)?.[JSONC_CONFIG] || DEFAULT_DUP_DATA);
+  setEditorValue(config[JSONC_CONFIG] || DEFAULT_DUP_DATA);
   setEditingConfigKey(id);
 }
 
@@ -327,7 +327,7 @@ async function reloadFromStorage(preferKey?: string) {
   editKeyForUI.value = key;
   setEditingConfigKey(key);
   const config = await getConfig(key);
-  setEditorValue((config as any)?.[JSONC_CONFIG] || DEFAULT_DUP_DATA);
+  setEditorValue(config[JSONC_CONFIG] || DEFAULT_DUP_DATA);
 }
 
 // 点击「导入」菜单：记录模式，覆盖模式先二次确认再打开文件选择框
@@ -519,7 +519,7 @@ onMounted(async () => {
   let monacoReady = true;
   if (shellRef.value) {
     editor = monaco.editor.create(shellRef.value, {
-      ...(getEditorConfig((config as any)?.[JSONC_CONFIG]) as any),
+      ...getEditorConfig(config[JSONC_CONFIG]),
       theme: isDark.value ? "xswitch-dark" : "xswitch-light",
     });
     saveConfig(editor.getValue(), editingKey);

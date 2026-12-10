@@ -1,3 +1,4 @@
+import type { editor } from "monaco-editor/esm/vs/editor/editor.api";
 import {
   DEFAULT_DATA,
   LANGUAGE_JSON,
@@ -5,7 +6,9 @@ import {
   SHOW_FOLDING_CONTROLS,
 } from './constants';
 
-export function getEditorConfig(value: string): object {
+export function getEditorConfig(
+  value: string | undefined
+): editor.IStandaloneEditorConstructionOptions {
   return {
     value: value || DEFAULT_DATA,
     language: LANGUAGE_JSON,
@@ -33,7 +36,7 @@ export function getEditorConfig(value: string): object {
     showFoldingControls: SHOW_FOLDING_CONTROLS,
 
     useTabStops: true,
-    wordBasedSuggestions: true,
+    wordBasedSuggestions: "matchingDocuments",
     quickSuggestions: true,
     suggestOnTriggerCharacters: true,
   };

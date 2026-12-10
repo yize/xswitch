@@ -17,7 +17,7 @@ import { JSONC2JSON, JSON_Parse } from "./utils";
 import { Enabled, ThemeMode } from "./enums";
 
 interface ConfigStorage {
-  [JSONC_CONFIG]: object | string;
+  [JSONC_CONFIG]: string | undefined;
 }
 interface OptionsStorage {
   [CLEAR_CACHE_ENABLED]: string;
@@ -315,7 +315,7 @@ export function setOptions(options: any): Promise<OptionsStorage> {
         corsEnabled: options.corsEnabled ? Enabled.YES : Enabled.NO,
         mcpEnabled: options.mcpEnabled ? Enabled.YES : Enabled.NO,
       },
-      resolve as any
+      resolve
     );
   });
 }
@@ -345,7 +345,7 @@ export function setThemeMode(mode: ThemeMode): Promise<object> {
       {
         [THEME_MODE_STORAGE_KEY]: mode,
       },
-      resolve as any
+      resolve
     );
   });
 }
