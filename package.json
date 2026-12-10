@@ -1,6 +1,6 @@
 {
   "name": "xswitch",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Xswitch - A compact proxy tool based on Chrome extensions (Vue 3 + Vite)",
   "type": "module",
   "scripts": {
