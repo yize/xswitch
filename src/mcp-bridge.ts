@@ -695,10 +695,13 @@ async function runProtectedMutation(
       const rollbackMessage =
         rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
       throw new Error(
-        `操作失败且自动回滚失败。保留的备份 ID: ${backup.id}。原始错误: ${originalMessage}；回滚错误: ${rollbackMessage}`
+        `操作失败且自动回滚失败。保留的备份 ID: ${backup.id}。原始错误: ${originalMessage}；回滚错误: ${rollbackMessage}`,
+        { cause: rollbackError }
       );
     }
-    throw new Error(`操作失败，已自动回滚。原始错误: ${originalMessage}`);
+    throw new Error(`操作失败，已自动回滚。原始错误: ${originalMessage}`, {
+      cause: error,
+    });
   }
 }
 
