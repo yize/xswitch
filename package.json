@@ -32,7 +32,7 @@
     "@crxjs/vite-plugin": "^3.0.0",
     "@eslint/js": "^10.0.1",
     "@tailwindcss/vite": "^4.3.5",
-    "@types/chrome": "^0.2.2",
+    "@types/chrome": "^0.3.10",
     "@types/node": "^24.19.5",
     "@vitejs/plugin-vue": "^6.1.1",
     "esbuild": "^0.28.2",
@@ -40,12 +40,12 @@
     "eslint-plugin-vue": "^10.13.0",
     "globals": "^17.15.0",
     "tailwindcss": "^4.3.5",
-    "typescript": "^5.6.0",
+    "typescript": "~6.0.3",
     "typescript-eslint": "^8.75.0",
     "vite": "^8.4.2",
     "vitest": "^5.1.2",
     "vue-eslint-parser": "^10.5.1",
-    "vue-tsc": "^3.3.7"
+    "vue-tsc": "^3.4.1"
   },
   "overrides": {
     "monaco-editor": {
