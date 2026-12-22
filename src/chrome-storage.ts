@@ -14,6 +14,7 @@ import {
   DEFAULT_DATA,
 } from "./constants";
 import { JSONC2JSON, JSON_Parse } from "./utils";
+import { mergeText } from "./text-merge";
 import { Enabled, ThemeMode } from "./enums";
 
 /** 规则分组（popup 上的标签页）。id "0" 是始终存在的默认分组。 */
@@ -264,6 +265,45 @@ export function saveConfig(
   editingConfigKey: string
 ): Promise<object> {
   return withStorageLock(() => writeConfig(jsonc, editingConfigKey));
+}
+
+export type EditorSaveResult =
+  | { status: "saved"; text: string }
+  | { status: "merged"; text: string }
+  | { status: "conflict"; theirs: string | undefined };
+
+function sameStoredText(a: string | undefined, b: string | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return a.replace(/\r\n?/g, "\n") === b.replace(/\r\n?/g, "\n");
+}
+
+/**
+ * 保存编辑器里的分组内容。base 是编辑器内容所依据的那一版存储内容：
+ * 存储里的内容已经不是 base（AI 或另一个标签页改过）时，不直接覆盖，
+ * 而是把双方的改动按行合并；双方改了同一处时不写入，交给用户选择。
+ */
+export function saveEditorText(
+  jsonc: string,
+  editingConfigKey: string,
+  base: string | undefined
+): Promise<EditorSaveResult> {
+  return withStorageLock(async () => {
+    const current = (await getConfig(editingConfigKey))[JSONC_CONFIG];
+    if (sameStoredText(current, base)) {
+      await writeConfig(jsonc, editingConfigKey);
+      return { status: "saved", text: jsonc };
+    }
+    if (current !== undefined && sameStoredText(current, jsonc)) {
+      return { status: "saved", text: current };
+    }
+    const merged =
+      base !== undefined && current !== undefined
+        ? mergeText(base, jsonc, current)
+        : null;
+    if (merged === null) return { status: "conflict", theirs: current };
+    await writeConfig(merged, editingConfigKey);
+    return { status: "merged", text: merged };
+  });
 }
 
 async function writeConfig(

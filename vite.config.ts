@@ -4,9 +4,10 @@ import tailwindcss from "@tailwindcss/vite";
 import { crx } from "@crxjs/vite-plugin";
 import { fileURLToPath, URL } from "node:url";
 import manifest from "./manifest.config.ts";
+import { monacoPatches } from "./monaco-patches.ts";
 
 export default defineConfig({
-  plugins: [vue(), tailwindcss(), crx({ manifest })],
+  plugins: [monacoPatches(), vue(), tailwindcss(), crx({ manifest })],
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),

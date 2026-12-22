@@ -59,6 +59,14 @@ export function parseRuleConfig(jsonc: string): RuleConfig {
   };
 }
 
+// 末尾换行跟原文保持一致：凭空加一个换行会让面板以为文件末尾被改过，
+// 和用户正在末尾输入的内容合并不上
+function keepTrailingNewline(original: string, updated: string): string {
+  const wanted = original === "" || /\n$/.test(original);
+  if (wanted && !updated.endsWith("\n")) return `${updated}\n`;
+  return updated;
+}
+
 export function updateJsoncArray(
   jsonc: string,
   property: "proxy" | "cors" | "dev" | "headers" | "pages",
@@ -73,7 +81,7 @@ export function updateJsoncArray(
       formattingOptions: JSONC_FORMATTING_OPTIONS,
     });
     const updated = applyEdits(jsonc, edits);
-    return updated.endsWith("\n") ? updated : `${updated}\n`;
+    return keepTrailingNewline(jsonc, updated);
   }
 
   let updated = jsonc;
@@ -103,7 +111,7 @@ export function updateJsoncArray(
       })
     );
   }
-  return updated.endsWith("\n") ? updated : `${updated}\n`;
+  return keepTrailingNewline(jsonc, updated);
 }
 
 export function assertProxy(value: unknown): asserts value is Array<[string, string]> {

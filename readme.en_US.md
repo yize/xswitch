@@ -187,6 +187,8 @@ Several AI sessions can stay open and take turns using XSwitch automatically: a 
 
 Every MCP write saves a complete snapshot in the extension before changing data. Failed writes or validation are rolled back automatically, while the 10 most recent successful snapshots are retained. Backup contents are never returned by the listing tool or sent off the local machine.
 
+If AI changes the group you are editing while the popup is open, the popup merges both sets of changes when it saves. When both sides changed the same lines, the popup asks which version to keep instead of silently overwriting either one.
+
 Developers can still install or remove the native bridge manually:
 
 ```bash

@@ -59,7 +59,9 @@ const {
   setOptions,
   updateConfigItems,
   importRules,
+  saveEditorText,
 } = await import("../src/chrome-storage");
+const { JSONC_CONFIG, JSON_CONFIG } = await import("../src/constants");
 
 beforeEach(() => {
   localArea.clear();
@@ -210,6 +212,58 @@ describe("并发写入", () => {
     expect(localArea._data.config_for_shown).toEqual({
       0: '{"cors":["a.com"]}',
       ai: '{"proxy":[]}',
+    });
+  });
+});
+
+describe("saveEditorText", () => {
+  beforeEach(() => {
+    localArea.clear();
+    syncArea.clear();
+    failNext = false;
+  });
+
+  const base = '{\n  "proxy": [\n    ["a.com", "b.com"]\n  ],\n  // note\n  "cors": []\n}';
+
+  it("存储里还是编辑器依据的那一版时直接保存", async () => {
+    await saveConfig(base, "1");
+    const mine = base.replace("note", "mine");
+    await expect(saveEditorText(mine, "1", base)).resolves.toEqual({
+      status: "saved",
+      text: mine,
+    });
+    expect((await getConfig("1"))[JSONC_CONFIG]).toBe(mine);
+  });
+
+  it("别处改了别的行时合并双方改动，不覆盖对方", async () => {
+    const theirs = base.replace('"b.com"', '"ai.com"');
+    await saveConfig(theirs, "1");
+    const mine = base.replace("note", "mine");
+    const result = await saveEditorText(mine, "1", base);
+    expect(result.status).toBe("merged");
+    const stored = (await getConfig("1"))[JSONC_CONFIG];
+    expect(stored).toContain('"ai.com"');
+    expect(stored).toContain("// mine");
+    expect(localArea._data[JSON_CONFIG]["1"]).toMatchObject({
+      proxy: [["a.com", "ai.com"]],
+    });
+  });
+
+  it("双方改了同一处时不写入，返回对方的内容", async () => {
+    const theirs = base.replace('"b.com"', '"ai.com"');
+    await saveConfig(theirs, "1");
+    const mine = base.replace('"b.com"', '"mine.com"');
+    await expect(saveEditorText(mine, "1", base)).resolves.toEqual({
+      status: "conflict",
+      theirs,
+    });
+    expect((await getConfig("1"))[JSONC_CONFIG]).toBe(theirs);
+  });
+
+  it("分组还没有内容时可以保存", async () => {
+    await expect(saveEditorText("{}", "7", undefined)).resolves.toEqual({
+      status: "saved",
+      text: "{}",
     });
   });
 });

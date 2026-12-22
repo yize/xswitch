@@ -50,6 +50,9 @@
   "overrides": {
     "monaco-editor": {
       "dompurify": "^3.4.12"
+    },
+    "@crxjs/vite-plugin": {
+      "node-html-parser": "^9.0.22"
     }
   }
 }

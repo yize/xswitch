@@ -41,8 +41,11 @@ import {
   exportRules,
   importRules,
   isValidRuleExport,
+  saveEditorText,
   type ConfigItem,
+  type EditorSaveResult,
 } from "@/chrome-storage";
+import { diffLines, mergeText, splitLines } from "@/text-merge";
 import { getEditorConfig } from "@/editor-config";
 import { registerRuleCompletion } from "@/rule-completion";
 import { describeRuleProblems } from "@/rule-problems";
@@ -166,10 +169,171 @@ function changeItems(update: (list: ConfigItem[]) => ConfigItem[]) {
     .catch(() => undefined);
 }
 
+/**
+ * 把内容放进编辑器：只改有差别的行，光标、滚动位置和撤销记录都保留。
+ * 内容来自存储，不需要再写回去。
+ */
+function applyEditorText(text: string) {
+  const model = editor?.getModel();
+  if (!editor || !model) return;
+  const hunks = diffLines(splitLines(model.getValue()), splitLines(text));
+  applyingExternal = true;
+  try {
+    if (!hunks) {
+      const view = editor.saveViewState();
+      editor.setValue(text);
+      editor.restoreViewState(view);
+      return;
+    }
+    if (hunks.length === 0) return;
+    const lineCount = model.getLineCount();
+    const lineEnd = (line: number) => model.getLineMaxColumn(line);
+    const edits = hunks.map(({ start, end, lines }) => {
+      // 行号从 1 开始；替换的行一直到末尾时，连同前面的换行一起换掉
+      if (end < lineCount) {
+        return {
+          range: new monaco.Range(start + 1, 1, end + 1, 1),
+          text: lines.map((line) => `${line}\n`).join(""),
+        };
+      }
+      if (start === 0) {
+        return { range: model.getFullModelRange(), text: lines.join("\n") };
+      }
+      return {
+        range: new monaco.Range(start, lineEnd(start), lineCount, lineEnd(lineCount)),
+        text: lines.map((line) => `\n${line}`).join(""),
+      };
+    });
+    editor.pushUndoStop();
+    editor.executeEdits("xswitch-sync", edits);
+    editor.pushUndoStop();
+  } finally {
+    applyingExternal = false;
+  }
+}
+
+// 编辑器内容所依据的存储内容。保存时拿它和存储里的现状比，
+// 不一致说明 AI 或别的标签页改过，要合并而不是直接覆盖。
+let editorBase: string | undefined;
+// 编辑器每换一次分组加一，旧分组的保存结果回来时据此丢弃
+let editorGeneration = 0;
+let saving = false;
+let saveAgain = false;
+// 双方改了同一处、等用户选择时，暂停保存这个分组
+let conflictOpen = false;
+
+async function saveEditorOnce() {
+  if (!editor) return;
+  const key = editingKey;
+  const generation = editorGeneration;
+  const mine = editor.getValue();
+  let result: EditorSaveResult | undefined;
+  const ok = await trackWrite(
+    saveEditorText(mine, key, editorBase).then((value) => {
+      result = value;
+    })
+  );
+  if (!editor || generation !== editorGeneration) return;
+  if (!ok || !result) {
+    editorUnsaved = true;
+    return;
+  }
+  if (result.status === "conflict") {
+    editorUnsaved = true;
+    showConflict(key, generation);
+    return;
+  }
+  editorUnsaved = false;
+  if (result.status === "saved") {
+    editorBase = result.text;
+    return;
+  }
+  // 合并成功：把对方的改动放进编辑器。等待期间用户可能又输入了，再合一次
+  const now = editor.getValue();
+  const local = now === mine ? result.text : mergeText(mine, now, result.text);
+  if (local === null) {
+    // 合不上就仍以 mine 为依据，下次保存会发现冲突并请用户选择
+    editorBase = mine;
+    return;
+  }
+  editorBase = result.text;
+  applyEditorText(local);
+}
+
 async function persistEditor() {
-  if (!editor || applyingExternal) return;
-  const saved = await trackWrite(saveConfig(editor.getValue(), editingKey));
-  editorUnsaved = !saved;
+  if (!editor || applyingExternal || conflictOpen) return;
+  if (saving) {
+    saveAgain = true;
+    return;
+  }
+  // 同一时间只保存一次，保证每次保存依据的都是上一次写进去的内容
+  saving = true;
+  try {
+    do {
+      saveAgain = false;
+      await saveEditorOnce();
+    } while (saveAgain && !conflictOpen);
+  } finally {
+    saving = false;
+  }
+}
+
+const CONFLICT_KEY = "editor-conflict";
+
+/**
+ * 双方改了同一处：用不抢焦点的提示请用户选择，选之前可以继续输入，暂不保存。
+ * 关掉提示等于先不决定，下次输入时会再问。
+ */
+function showConflict(key: string, generation: number) {
+  if (conflictOpen) return;
+  conflictOpen = true;
+  let settled = false;
+  const stillHere = () =>
+    !!editor && generation === editorGeneration && key === editingKey;
+  const settle = () => {
+    if (settled) return false;
+    settled = true;
+    conflictOpen = false;
+    notification.close(CONFLICT_KEY);
+    return stillHere();
+  };
+  const keepMine = async () => {
+    if (!settle() || !editor) return;
+    const mine = editor.getValue();
+    const saved = await trackWrite(saveConfig(mine, key));
+    if (!stillHere()) return;
+    editorUnsaved = !saved;
+    if (saved) editorBase = mine;
+    // 保存期间又输入的内容按正常流程补存
+    void persistEditor();
+  };
+  const useTheirs = async () => {
+    if (!settle()) return;
+    const theirs = (await getConfig(key))[JSONC_CONFIG];
+    if (!stillHere()) return;
+    editorUnsaved = false;
+    editorBase = theirs;
+    applyEditorText(theirs ?? DEFAULT_DUP_DATA);
+    // 存储里还没有内容时，把编辑器里的默认内容存进去
+    if (theirs === undefined) void persistEditor();
+  };
+  notification.warning({
+    key: CONFLICT_KEY,
+    message: "这个分组刚被别处改过",
+    description:
+      "AI 或另一个标签页刚改了这个分组，和你正在改的是同一处，没法自动合并。你的改动暂未保存，请选择保留哪一份。",
+    duration: 0,
+    btn: () =>
+      h("span", { style: "display:flex;gap:8px" }, [
+        h(Button, { size: "small", onClick: useTheirs }, () => "用对方的"),
+        h(Button, { type: "primary", size: "small", onClick: keepMine }, () => "保留我的"),
+      ]),
+    onClose: () => {
+      if (settled) return;
+      settled = true;
+      conflictOpen = false;
+    },
+  });
 }
 
 /** 编辑器会统一换行符，比较内容时忽略这个差别 */
@@ -205,20 +369,13 @@ async function syncFromStorage() {
     return;
   }
   const text = config[JSONC_CONFIG];
-  if (
-    editor &&
-    !editorUnsaved &&
-    text !== undefined &&
-    !isSameText(text, editor.getValue())
-  ) {
-    const view = editor.saveViewState();
-    applyingExternal = true;
-    try {
-      editor.setValue(text);
-    } finally {
-      applyingExternal = false;
-    }
-    editor.restoreViewState(view);
+  if (saving) {
+    scheduleSync();
+    return;
+  }
+  if (editor && !editorUnsaved && !conflictOpen && text !== undefined) {
+    editorBase = text;
+    if (!isSameText(text, editor.getValue())) applyEditorText(text);
   }
 }
 
@@ -263,6 +420,14 @@ async function openGroup(id: string) {
   // 等待期间又点了别的分组，以最后一次为准
   if (request !== openRequest) return;
   editingKey = id;
+  editorGeneration += 1;
+  // 换了分组，之前那个分组的冲突提示不再适用
+  if (conflictOpen) {
+    conflictOpen = false;
+    notification.close(CONFLICT_KEY);
+  }
+  editorBase = config[JSONC_CONFIG];
+  editorUnsaved = false;
   editor?.setValue(config[JSONC_CONFIG] || DEFAULT_DUP_DATA);
   setEditingConfigKey(id);
 }
@@ -504,6 +669,7 @@ onMounted(async () => {
   editingKey = items.value.some((item) => item.id === lastKey) ? lastKey : "0";
   editKeyForUI.value = editingKey;
   const config = await getConfig(editingKey);
+  editorBase = config[JSONC_CONFIG];
   await removeUnusedItems();
 
   let monacoReady = true;
