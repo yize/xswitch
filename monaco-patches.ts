@@ -32,13 +32,23 @@ export function patchContiguousTokensEditing(code: string): string {
   return code.replace(INSERT_INTO_EMPTY_LINE, INSERT_INTO_EMPTY_LINE_FIXED);
 }
 
+function transformMonaco(code: string, id: string) {
+  if (!CONTIGUOUS_TOKENS_EDITING.test(id.split("?")[0])) return null;
+  return { code: patchContiguousTokensEditing(code), map: null };
+}
+
 export function monacoPatches(): Plugin {
   return {
     name: "xswitch-monaco-patches",
     enforce: "pre",
-    transform(code, id) {
-      if (!CONTIGUOUS_TOKENS_EDITING.test(id.split("?")[0])) return null;
-      return { code: patchContiguousTokensEditing(code), map: null };
-    },
+    // 开发模式下 monaco 会被预打包，预打包不走这里的 transform，要单独挂一份
+    config: () => ({
+      optimizeDeps: {
+        rolldownOptions: {
+          plugins: [{ name: "xswitch-monaco-patches", transform: transformMonaco }],
+        },
+      },
+    }),
+    transform: transformMonaco,
   };
 }

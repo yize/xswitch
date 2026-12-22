@@ -60,6 +60,8 @@ const {
   updateConfigItems,
   importRules,
   saveEditorText,
+  getConflictDrafts,
+  setConflictDraft,
 } = await import("../src/chrome-storage");
 const { JSONC_CONFIG, JSON_CONFIG } = await import("../src/constants");
 
@@ -265,5 +267,37 @@ describe("saveEditorText", () => {
       status: "saved",
       text: "{}",
     });
+  });
+});
+
+describe("冲突草稿", () => {
+  beforeEach(() => {
+    localArea.clear();
+  });
+
+  it("按分组保存和清除，互不影响", async () => {
+    await Promise.all([
+      setConflictDraft("1", { text: "mine-1", theirs: "theirs-1" }),
+      setConflictDraft("2", { text: "mine-2" }),
+    ]);
+    expect(await getConflictDrafts()).toEqual({
+      "1": { text: "mine-1", theirs: "theirs-1" },
+      "2": { text: "mine-2" },
+    });
+    await setConflictDraft("1", null);
+    expect(await getConflictDrafts()).toEqual({ "2": { text: "mine-2" } });
+  });
+
+  it("保存「保留我的」时以发现冲突时的对方内容为依据，保留对方之后在别处的改动", async () => {
+    const base = '{\n  "proxy": [\n    ["a.com", "b.com"]\n  ],\n  "cors": ["x.com"]\n}';
+    const theirsAtConflict = base.replace('"b.com"', '"ai.com"');
+    const later = theirsAtConflict.replace('"x.com"', '"z.com"');
+    await saveConfig(later, "1");
+    const mine = base.replace('"b.com"', '"mine.com"');
+    const result = await saveEditorText(mine, "1", theirsAtConflict);
+    expect(result.status).toBe("merged");
+    const stored = (await getConfig("1"))[JSONC_CONFIG];
+    expect(stored).toContain('"mine.com"');
+    expect(stored).toContain('"z.com"');
   });
 });

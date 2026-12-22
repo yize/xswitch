@@ -29,7 +29,6 @@ import {
 import { Enabled, ThemeMode } from "@/enums";
 import {
   getConfig,
-  saveConfig,
   setChecked,
   getChecked,
   openLink,
@@ -42,6 +41,8 @@ import {
   importRules,
   isValidRuleExport,
   saveEditorText,
+  getConflictDrafts,
+  setConflictDraft,
   type ConfigItem,
   type EditorSaveResult,
 } from "@/chrome-storage";
@@ -219,28 +220,24 @@ let editorBase: string | undefined;
 let editorGeneration = 0;
 let saving = false;
 let saveAgain = false;
-// 双方改了同一处、等用户选择时，暂停保存这个分组
-let conflictOpen = false;
+let saveLoop: Promise<void> = Promise.resolve();
+// 当前分组和别处改了同一处、等用户选择：期间暂停保存，用户的内容存成草稿。
+// theirs 是发现冲突时存储里的内容，「保留我的」以它为依据合并
+let conflict: { key: string; theirs: string | undefined } | null = null;
+let conflictNoticeOpen = false;
+let resolvingConflict = false;
+let resolveTask: Promise<void> = Promise.resolve();
 
-async function saveEditorOnce() {
+const CONFLICT_KEY = "editor-conflict";
+
+/** 根据一次保存的结果更新编辑器；mine 是这次保存的内容 */
+function applySaveResult(result: EditorSaveResult, mine: string) {
   if (!editor) return;
-  const key = editingKey;
-  const generation = editorGeneration;
-  const mine = editor.getValue();
-  let result: EditorSaveResult | undefined;
-  const ok = await trackWrite(
-    saveEditorText(mine, key, editorBase).then((value) => {
-      result = value;
-    })
-  );
-  if (!editor || generation !== editorGeneration) return;
-  if (!ok || !result) {
-    editorUnsaved = true;
-    return;
-  }
   if (result.status === "conflict") {
+    conflict = { key: editingKey, theirs: result.theirs };
     editorUnsaved = true;
-    showConflict(key, generation);
+    saveDraft();
+    showConflictNotice();
     return;
   }
   editorUnsaved = false;
@@ -260,63 +257,75 @@ async function saveEditorOnce() {
   applyEditorText(local);
 }
 
-async function persistEditor() {
-  if (!editor || applyingExternal || conflictOpen) return;
+async function saveEditorOnce() {
+  if (!editor) return;
+  const key = editingKey;
+  const generation = editorGeneration;
+  const mine = editor.getValue();
+  let result: EditorSaveResult | undefined;
+  const ok = await trackWrite(
+    saveEditorText(mine, key, editorBase).then((value) => {
+      result = value;
+    })
+  );
+  if (!editor || generation !== editorGeneration) return;
+  if (!ok || !result) {
+    editorUnsaved = true;
+    return;
+  }
+  applySaveResult(result, mine);
+}
+
+function persistEditor() {
+  if (!editor || applyingExternal) return;
+  if (conflict) {
+    // 正在处理用户的选择时不动草稿，处理完会按正常流程补存
+    if (resolvingConflict) return;
+    saveDraft();
+    if (!conflictNoticeOpen) showConflictNotice();
+    return;
+  }
   if (saving) {
     saveAgain = true;
     return;
   }
   // 同一时间只保存一次，保证每次保存依据的都是上一次写进去的内容
   saving = true;
-  try {
-    do {
-      saveAgain = false;
-      await saveEditorOnce();
-    } while (saveAgain && !conflictOpen);
-  } finally {
-    saving = false;
-  }
+  saveLoop = (async () => {
+    try {
+      do {
+        saveAgain = false;
+        await saveEditorOnce();
+      } while (saveAgain && !conflict);
+    } finally {
+      saving = false;
+    }
+  })();
 }
 
-const CONFLICT_KEY = "editor-conflict";
+/** 把冲突期间编辑器里的内容存成草稿 */
+function saveDraft() {
+  if (!editor || !conflict) return;
+  setConflictDraft(conflict.key, {
+    text: editor.getValue(),
+    theirs: conflict.theirs,
+  }).catch(() => {
+    message.error({ content: "草稿保存失败，请尽快选择保留哪一份", key: "draft-failed" });
+  });
+}
+
+function finishConflict(key: string) {
+  conflict = null;
+  void setConflictDraft(key, null).catch(() => undefined);
+}
 
 /**
  * 双方改了同一处：用不抢焦点的提示请用户选择，选之前可以继续输入，暂不保存。
- * 关掉提示等于先不决定，下次输入时会再问。
+ * 关掉提示等于先不决定，再输入时会再问；换分组或关掉面板后，回到这个分组时也会再问。
  */
-function showConflict(key: string, generation: number) {
-  if (conflictOpen) return;
-  conflictOpen = true;
-  let settled = false;
-  const stillHere = () =>
-    !!editor && generation === editorGeneration && key === editingKey;
-  const settle = () => {
-    if (settled) return false;
-    settled = true;
-    conflictOpen = false;
-    notification.close(CONFLICT_KEY);
-    return stillHere();
-  };
-  const keepMine = async () => {
-    if (!settle() || !editor) return;
-    const mine = editor.getValue();
-    const saved = await trackWrite(saveConfig(mine, key));
-    if (!stillHere()) return;
-    editorUnsaved = !saved;
-    if (saved) editorBase = mine;
-    // 保存期间又输入的内容按正常流程补存
-    void persistEditor();
-  };
-  const useTheirs = async () => {
-    if (!settle()) return;
-    const theirs = (await getConfig(key))[JSONC_CONFIG];
-    if (!stillHere()) return;
-    editorUnsaved = false;
-    editorBase = theirs;
-    applyEditorText(theirs ?? DEFAULT_DUP_DATA);
-    // 存储里还没有内容时，把编辑器里的默认内容存进去
-    if (theirs === undefined) void persistEditor();
-  };
+function showConflictNotice() {
+  if (!conflict) return;
+  conflictNoticeOpen = true;
   notification.warning({
     key: CONFLICT_KEY,
     message: "这个分组刚被别处改过",
@@ -325,15 +334,66 @@ function showConflict(key: string, generation: number) {
     duration: 0,
     btn: () =>
       h("span", { style: "display:flex;gap:8px" }, [
-        h(Button, { size: "small", onClick: useTheirs }, () => "用对方的"),
-        h(Button, { type: "primary", size: "small", onClick: keepMine }, () => "保留我的"),
+        h(Button, { size: "small", onClick: () => resolveConflict("theirs") }, () => "用对方的"),
+        h(
+          Button,
+          { type: "primary", size: "small", onClick: () => resolveConflict("mine") },
+          () => "保留我的"
+        ),
       ]),
     onClose: () => {
-      if (settled) return;
-      settled = true;
-      conflictOpen = false;
+      conflictNoticeOpen = false;
     },
   });
+}
+
+function resolveConflict(choice: "mine" | "theirs") {
+  const current = conflict;
+  if (!editor || !current || resolvingConflict || current.key !== editingKey) return;
+  resolvingConflict = true;
+  notification.close(CONFLICT_KEY);
+  const generation = editorGeneration;
+  const stillHere = () =>
+    !!editor && generation === editorGeneration && conflict === current;
+  resolveTask = (async () => {
+    try {
+      if (choice === "theirs") {
+        const theirs = (await getConfig(current.key))[JSONC_CONFIG];
+        if (!stillHere()) return;
+        finishConflict(current.key);
+        editorUnsaved = false;
+        editorBase = theirs;
+        applyEditorText(theirs ?? DEFAULT_DUP_DATA);
+        return;
+      }
+      // 以发现冲突时对方的内容为依据：冲突那一处用自己的，之后对方在别处的改动保留
+      const mine = editor!.getValue();
+      let result: EditorSaveResult | undefined;
+      const ok = await trackWrite(
+        saveEditorText(mine, current.key, current.theirs).then((value) => {
+          result = value;
+        })
+      );
+      if (!stillHere()) return;
+      if (!ok || !result) {
+        showConflictNotice();
+        return;
+      }
+      if (result.status === "conflict") {
+        // 提示出现之后对方又改了同一处，以最新的内容再问一次
+        conflict = { key: current.key, theirs: result.theirs };
+        saveDraft();
+        showConflictNotice();
+        return;
+      }
+      finishConflict(current.key);
+      applySaveResult(result, mine);
+    } finally {
+      resolvingConflict = false;
+    }
+    // 选择期间又输入的内容按正常流程补存；存储里还没有内容时把默认内容存进去
+    persistEditor();
+  })();
 }
 
 /** 编辑器会统一换行符，比较内容时忽略这个差别 */
@@ -373,7 +433,7 @@ async function syncFromStorage() {
     scheduleSync();
     return;
   }
-  if (editor && !editorUnsaved && !conflictOpen && text !== undefined) {
+  if (editor && !editorUnsaved && !conflict && text !== undefined) {
     editorBase = text;
     if (!isSameText(text, editor.getValue())) applyEditorText(text);
   }
@@ -416,19 +476,39 @@ function commitRename() {
 async function openGroup(id: string) {
   const request = ++openRequest;
   editKeyForUI.value = id;
-  const config = await getConfig(id);
-  // 等待期间又点了别的分组，以最后一次为准
-  if (request !== openRequest) return;
-  editingKey = id;
-  editorGeneration += 1;
-  // 换了分组，之前那个分组的冲突提示不再适用
-  if (conflictOpen) {
-    conflictOpen = false;
+  let config: Awaited<ReturnType<typeof getConfig>>;
+  let drafts: Awaited<ReturnType<typeof getConflictDrafts>>;
+  for (;;) {
+    // 先等手头的保存写完，否则最后几次输入会跟着编辑器内容一起被换掉
+    while (saving || resolvingConflict) await Promise.all([saveLoop, resolveTask]);
+    if (request !== openRequest) return;
+    [config, drafts] = await Promise.all([getConfig(id), getConflictDrafts()]);
+    // 等待期间又点了别的分组，以最后一次为准
+    if (request !== openRequest) return;
+    if (!saving && !resolvingConflict) break;
+  }
+  // 离开的分组还在等用户选择：内容留作草稿，回到这个分组时再问
+  if (conflict) {
+    if (items.value.some((item) => item.id === conflict!.key)) saveDraft();
+    else finishConflict(conflict.key);
+    conflict = null;
     notification.close(CONFLICT_KEY);
   }
-  editorBase = config[JSONC_CONFIG];
-  editorUnsaved = false;
-  editor?.setValue(config[JSONC_CONFIG] || DEFAULT_DUP_DATA);
+  editingKey = id;
+  editorGeneration += 1;
+  const draft = drafts[id];
+  if (draft) {
+    // 上次没选完的冲突：恢复用户的内容，再问一次
+    conflict = { key: id, theirs: draft.theirs };
+    editorBase = draft.theirs;
+    editorUnsaved = true;
+    editor?.setValue(draft.text);
+    showConflictNotice();
+  } else {
+    editorBase = config[JSONC_CONFIG];
+    editorUnsaved = false;
+    editor?.setValue(config[JSONC_CONFIG] || DEFAULT_DUP_DATA);
+  }
   setEditingConfigKey(id);
 }
 
@@ -669,20 +749,32 @@ onMounted(async () => {
   editingKey = items.value.some((item) => item.id === lastKey) ? lastKey : "0";
   editKeyForUI.value = editingKey;
   const config = await getConfig(editingKey);
-  editorBase = config[JSONC_CONFIG];
+  const drafts = await getConflictDrafts();
+  // 分组已经不在的草稿没用了
+  Object.keys(drafts)
+    .filter((key) => !items.value.some((item) => item.id === key))
+    .forEach((key) => void setConflictDraft(key, null).catch(() => undefined));
+  const draft = drafts[editingKey];
+  editorBase = draft ? draft.theirs : config[JSONC_CONFIG];
   await removeUnusedItems();
 
   let monacoReady = true;
   if (shellRef.value) {
     editor = monaco.editor.create(shellRef.value, {
-      ...getEditorConfig(config[JSONC_CONFIG]),
+      ...getEditorConfig(draft ? draft.text : config[JSONC_CONFIG]),
       theme: isDark.value ? "xswitch-dark" : "xswitch-light",
     });
-    void persistEditor();
+    if (draft) {
+      // 上次关掉面板时还没选完的冲突：恢复用户的内容，再问一次
+      conflict = { key: editingKey, theirs: draft.theirs };
+      editorUnsaved = true;
+      showConflictNotice();
+    }
+    persistEditor();
 
     completionProvider = registerRuleCompletion();
 
-    editor.onDidChangeModelContent(() => void persistEditor());
+    editor.onDidChangeModelContent(() => persistEditor());
 
     editor.onDidScrollChange(() => {
       if (monacoReady && editor) {

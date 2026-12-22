@@ -306,6 +306,43 @@ export function saveEditorText(
   });
 }
 
+/**
+ * 面板和别处改了同一处、用户还没选择保留哪一份时，用户的内容先存成草稿，
+ * 换分组或关掉面板也不会丢。theirs 是发现冲突时存储里的内容，「保留我的」以它为依据合并。
+ */
+export interface ConflictDraft {
+  text: string;
+  theirs?: string;
+}
+type ConflictDrafts = Record<string, ConflictDraft>;
+const CONFLICT_DRAFTS = "editor_conflict_drafts";
+let draftQueue: Promise<unknown> = Promise.resolve();
+
+export async function getConflictDrafts(): Promise<ConflictDrafts> {
+  const result = await csmInstance.get<{ [CONFLICT_DRAFTS]: ConflictDrafts }>({
+    [CONFLICT_DRAFTS]: {},
+  });
+  const drafts = result[CONFLICT_DRAFTS];
+  return drafts && typeof drafts === "object" && !Array.isArray(drafts) ? drafts : {};
+}
+
+/** 写入或清除（draft 为 null）一个分组的草稿；同一页面内按调用顺序执行 */
+export function setConflictDraft(
+  key: string,
+  draft: ConflictDraft | null
+): Promise<void> {
+  const run = async () => {
+    const drafts = await getConflictDrafts();
+    if (draft) drafts[key] = draft;
+    else if (key in drafts) delete drafts[key];
+    else return;
+    await csmInstance.set({ [CONFLICT_DRAFTS]: drafts });
+  };
+  const result = draftQueue.then(run, run);
+  draftQueue = result.catch(() => undefined);
+  return result;
+}
+
 async function writeConfig(
   jsonc: string,
   editingConfigKey: string
