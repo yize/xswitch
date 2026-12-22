@@ -226,9 +226,19 @@ describe("XSwitch MCP installer", () => {
     expect(found.status, found.stderr).toBe(0);
     expect(found.stdout).toContain("started");
 
+    // 启动脚本会补上 /usr/local/bin 等固定目录，有的机器（如 CI）那里真有 node。
+    // 换成空目录，才能不依赖机器环境地测"到处都找不到"的情况
+    const emptyDirectory = path.join(sandbox, "empty");
+    fs.mkdirSync(emptyDirectory);
+    const isolated = script.replace(
+      "/opt/homebrew/bin:/usr/local/bin",
+      emptyDirectory
+    );
+    expect(isolated).not.toBe(script);
+    fs.writeFileSync(launcher, isolated);
     const missing = spawnSync(launcher, [], {
       encoding: "utf8",
-      env: { PATH: "/usr/bin:/bin", HOME: sandbox },
+      env: { PATH: emptyDirectory, HOME: sandbox },
     });
     expect(missing.status).toBe(1);
     expect(missing.stderr).toContain("Node.js not found");
