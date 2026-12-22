@@ -150,4 +150,90 @@ describe("XSwitch MCP server", () => {
     },
     10_000
   );
+
+  async function startClient(socketPath: string) {
+    const client = new Client({ name: "xswitch-test", version: "1.0.0" });
+    await client.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [
+          process.env.XSWITCH_MCP_SERVER_PATH || path.resolve("mcp/server.js"),
+        ],
+        env: { PATH: process.env.PATH || "", HOME: os.homedir(), XSWITCH_MCP_SOCKET: socketPath },
+        stderr: "ignore",
+      })
+    );
+    cleanup.push(() => client.close());
+    return client;
+  }
+
+  /** 模拟扩展：握手后把每个请求的方法名回传；通道断开就重连，与 native host 一致 */
+  function startExtension(socketPath: string) {
+    let stopped = false;
+    let connections = 0;
+    let socket: net.Socket;
+    const connect = () => {
+      if (stopped) return;
+      socket = net.createConnection(socketPath);
+      const decoder = new JsonLineDecoder();
+      socket.on("connect", () => {
+        connections += 1;
+        socket.write(encodeJsonLine({ type: "hello", extension_version: "test" }));
+      });
+      socket.on("data", (chunk) => {
+        for (const message of decoder.push(chunk)) {
+          socket.write(
+            encodeJsonLine({ type: "response", id: message.id, result: message.method })
+          );
+        }
+      });
+      socket.on("error", () => undefined);
+      socket.on("close", () => setTimeout(connect, 50));
+    };
+    connect();
+    cleanup.push(() => {
+      stopped = true;
+      socket.destroy();
+    });
+    return { connections: () => connections };
+  }
+
+  it("a second session neither disturbs the first nor stays broken after it ends", async () => {
+    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "xswitch-mcp-test-"));
+    const socketPath = path.join(tempDirectory, "bridge.sock");
+    cleanup.push(() => fs.rmSync(tempDirectory, { recursive: true, force: true }));
+    const callState = (client: Client) =>
+      client.callTool({ name: "get_xswitch_state", arguments: {} });
+
+    const first = await startClient(socketPath);
+    await waitForSocket(socketPath);
+    const extension = startExtension(socketPath);
+    expect((await callState(first)).isError).not.toBe(true);
+
+    const second = await startClient(socketPath);
+    const busy = await callState(second);
+    expect(busy.isError).toBe(true);
+    expect(JSON.stringify(busy.content)).toContain("already running");
+
+    // 第二个会话探测过通道之后，第一个会话的扩展连接没有被顶掉
+    expect((await callState(first)).isError).not.toBe(true);
+    expect(extension.connections()).toBe(1);
+
+    await first.close();
+    const recovered = await callState(second);
+    expect(recovered.isError).not.toBe(true);
+    expect(JSON.stringify(recovered.content)).toContain("get_state");
+  }, 15_000);
+
+  it("sessions starting at the same moment all stay available", async () => {
+    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "xswitch-mcp-test-"));
+    const socketPath = path.join(tempDirectory, "bridge.sock");
+    cleanup.push(() => fs.rmSync(tempDirectory, { recursive: true, force: true }));
+    const clients = await Promise.all(
+      Array.from({ length: 6 }, () => startClient(socketPath))
+    );
+    for (const client of clients) {
+      expect((await client.listTools()).tools.length).toBeGreaterThan(0);
+    }
+  }, 15_000);
 });

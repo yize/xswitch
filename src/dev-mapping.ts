@@ -156,6 +156,8 @@ export function normalizeDevMapping(input: unknown): NormalizedDevMapping {
 export function buildDevLoaderSource(serverUrl: string): string {
   const origin = new URL(serverUrl).origin;
   return [
+    // 包在 async 函数里：入口不是模块脚本（如 webpack 产物）时顶层 await 是语法错误
+    "(async()=>{",
     `const S=${JSON.stringify(serverUrl)},O=${JSON.stringify(origin)};`,
     "if(!window.__xswitch_dev__){",
     'const st=window.__xswitch_dev__={server:S,status:"loading"};',
@@ -174,6 +176,7 @@ export function buildDevLoaderSource(serverUrl: string): string {
     'st.status="error";st.error=String(e);',
     'console.error("[XSwitch] 无法从 dev server 加载: "+S+"。请确认 dev server 已启动，且浏览器允许该页面访问本地网络。",e);',
     "}}",
+    "})();",
   ].join("");
 }
 

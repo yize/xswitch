@@ -1,11 +1,10 @@
 import {
   EMPTY_STRING,
+  JSONC_CONFIG,
   JSON_CONFIG,
   DISABLED,
   CLEAR_CACHE_ENABLED,
   CORS_ENABLED_STORAGE_KEY,
-  PROXY_STORAGE_KEY,
-  CORS_STORAGE,
   ACTIVE_KEYS,
   USE_CHROME_STORAGE_SYNC_FN,
   GREY_ICON_PATH,
@@ -15,8 +14,10 @@ import {
   MCP_ENABLED_STORAGE_KEY,
 } from "./constants";
 import { BadgeText, Enabled, IconBackgroundColor } from "./enums";
-import { ChromeStorageManager, getChecked } from "./chrome-storage";
+import { ChromeStorageManager } from "./chrome-storage";
+import { resolveActiveGroups } from "./active-groups";
 import {
+  createRedirectResolver,
   createRequestMatcher,
   type GroupConfig,
 } from "./declarative-net-request";
@@ -31,76 +32,27 @@ import {
   type RuleApplyResult,
 } from "./rule-status";
 
+const STORAGE_AREA = USE_CHROME_STORAGE_SYNC_FN ? "sync" : "local";
 const csmInstance = new ChromeStorageManager({
   useChromeStorageSyncFn: USE_CHROME_STORAGE_SYNC_FN,
 });
 
-// 运行时状态（此前借助 forward 单例保存，现直接用模块级变量）
+// 运行时状态，由 reloadAndApplyRules 从存储整体刷新
 let parseError: boolean = false;
 let corsEnabled: boolean = true;
 let clearCacheEnabled: boolean = true;
 let clearRunning: boolean = false;
 // DISABLED 存储位：值为 Enabled.YES 表示开关处于开启状态
 let switchState: Enabled = Enabled.YES;
-let jsonActiveKeys: string[] = ["0"];
-let conf: StorageJSON = {
-  0: {
-    [PROXY_STORAGE_KEY]: [],
-    [CORS_STORAGE]: [],
-  },
-};
 // 当前生效的规则分组（默认分组 + 所有已启用分组）
 let activeGroups: GroupConfig[] = [];
 // 判断一个请求是否会被当前规则处理，用于按需清缓存
 let matchesActiveRule: (url: string) => boolean = () => false;
-
-const DEV_STORAGE_KEY = "dev";
-const HEADERS_STORAGE_KEY = "headers";
-const PAGES_STORAGE_KEY = "pages";
-
-interface SingleConfig {
-  [PROXY_STORAGE_KEY]: Array<[]>;
-  [CORS_STORAGE]: string[];
-}
-
-interface StorageJSON {
-  0: SingleConfig;
-  [key: string]: any;
-}
+// 按当前规则算出一个请求会被转去哪些地址，清缓存时连同目标站点一起清
+let resolveRedirects: (url: string) => string[] = () => [];
 
 function isEnabled(): boolean {
   return switchState !== Enabled.NO;
-}
-
-/**
- * 取出默认分组与所有已启用分组的配置。每个分组保持独立，
- * 这样分组级的 pages 限定和"哪条规则没生效"的定位都能对应回分组。
- */
-function getActiveGroups(config: StorageJSON): GroupConfig[] {
-  const keys = ["0", ...jsonActiveKeys.filter((key) => key !== "0")];
-  const groups: GroupConfig[] = [];
-  keys.forEach((key: string) => {
-    const group = config?.[key];
-    if (!group || typeof group !== "object") return;
-    groups.push({
-      id: key,
-      proxy: Array.isArray(group[PROXY_STORAGE_KEY])
-        ? group[PROXY_STORAGE_KEY]
-        : [],
-      cors: Array.isArray(group[CORS_STORAGE]) ? group[CORS_STORAGE] : [],
-      dev: Array.isArray(group[DEV_STORAGE_KEY]) ? group[DEV_STORAGE_KEY] : [],
-      headers: Array.isArray(group[HEADERS_STORAGE_KEY])
-        ? group[HEADERS_STORAGE_KEY]
-        : [],
-      pages: group[PAGES_STORAGE_KEY],
-    });
-  });
-  return groups;
-}
-
-function setActiveGroups(groups: GroupConfig[]): void {
-  activeGroups = groups;
-  matchesActiveRule = createRequestMatcher(groups);
 }
 
 /**
@@ -121,142 +73,74 @@ async function applyRules(): Promise<RuleApplyResult | null> {
 }
 
 /**
- * 从存储重新读取全部相关状态后应用规则。
- * 供 MCP 桥接在写入后同步确认"规则是否真的生效"。
+ * 从存储重新读取全部相关状态后应用规则。启动、存储变化、MCP 写入后都走这里，
+ * 返回值说明规则是否真的生效。
  */
 async function reloadAndApplyRules(): Promise<RuleApplyResult> {
-  const result = await csmInstance.get({
-    [JSON_CONFIG]: {
-      0: {
-        [PROXY_STORAGE_KEY]: [],
-        [CORS_STORAGE]: [],
-      },
-    },
+  const result = await csmInstance.get<Record<string, unknown>>({
+    [JSONC_CONFIG]: {},
+    [JSON_CONFIG]: {},
     [ACTIVE_KEYS]: ["0"],
     [DISABLED]: Enabled.YES,
+    [CLEAR_CACHE_ENABLED]: Enabled.YES,
     [CORS_ENABLED_STORAGE_KEY]: Enabled.YES,
   });
-  jsonActiveKeys = result[ACTIVE_KEYS] || ["0"];
-  switchState = result[DISABLED];
+  switchState = result[DISABLED] as Enabled;
+  clearCacheEnabled = result[CLEAR_CACHE_ENABLED] === Enabled.YES;
   corsEnabled = result[CORS_ENABLED_STORAGE_KEY] === Enabled.YES;
-  if (result[JSON_CONFIG]) {
-    conf = result[JSON_CONFIG];
-    setActiveGroups(getActiveGroups(conf));
-  }
-  return (
-    (await applyRules()) ?? {
-      ok: false,
-      ruleCount: 0,
-      skipped: [],
-      error: "declarativeNetRequest 不可用",
-    }
+  activeGroups = resolveActiveGroups(
+    result[JSONC_CONFIG],
+    result[JSON_CONFIG],
+    result[ACTIVE_KEYS]
   );
+  matchesActiveRule = createRequestMatcher(activeGroups);
+  resolveRedirects = createRedirectResolver(activeGroups);
+  const applied = await applyRules();
+  if (applied) return applied;
+  setIcon();
+  return {
+    ok: false,
+    ruleCount: 0,
+    skipped: [],
+    error: "declarativeNetRequest 不可用",
+  };
+}
+
+function reloadAndLogErrors(): Promise<unknown> {
+  return reloadAndApplyRules().catch((error) => {
+    console.error("[XSwitch] 读取配置失败", error);
+  });
 }
 
 registerRuleApplier(reloadAndApplyRules);
 
-// 初始化：读取配置并计算生效配置
-csmInstance.get(
-  {
-    [JSON_CONFIG]: {
-      0: {
-        [PROXY_STORAGE_KEY]: [],
-        [CORS_STORAGE]: [],
-      },
-    },
-    [ACTIVE_KEYS]: ["0"],
-  },
-  (result: any) => {
-    jsonActiveKeys = result[ACTIVE_KEYS] || ["0"];
-    if (result && result[JSON_CONFIG]) {
-      conf = result[JSON_CONFIG];
-      setActiveGroups(getActiveGroups(conf));
-    } else {
-      setActiveGroups([]);
-      parseError = false;
-    }
-  }
-);
+// 启动时应用一次规则；面板查询规则状态时要等它完成
+const initialApply = reloadAndLogErrors();
 
-// 初始化：读取开关与选项状态
-csmInstance.get(
-  {
-    [DISABLED]: Enabled.YES,
-    [CLEAR_CACHE_ENABLED]: Enabled.YES,
-    [CORS_ENABLED_STORAGE_KEY]: Enabled.YES,
-  },
-  (result: any) => {
-    switchState = result[DISABLED];
-    clearCacheEnabled = result[CLEAR_CACHE_ENABLED] === Enabled.YES;
-    corsEnabled = result[CORS_ENABLED_STORAGE_KEY] === Enabled.YES;
-    setIcon();
-  }
-);
+// 会影响规则或图标的存储项；主题、正在编辑的分组、MCP 备份等变化不需要重新应用
+const RULE_STORAGE_KEYS = [
+  JSONC_CONFIG,
+  JSON_CONFIG,
+  ACTIVE_KEYS,
+  DISABLED,
+  CLEAR_CACHE_ENABLED,
+  CORS_ENABLED_STORAGE_KEY,
+];
 
-chrome.storage.onChanged.addListener((changes) => {
-  if (changes[ACTIVE_KEYS]) {
-    jsonActiveKeys = changes[ACTIVE_KEYS].newValue as string[];
-  }
-
-  if (changes[DISABLED]) {
-    switchState = changes[DISABLED].newValue as Enabled;
-  }
-
-  if (changes[CLEAR_CACHE_ENABLED]) {
-    clearCacheEnabled = changes[CLEAR_CACHE_ENABLED].newValue === Enabled.YES;
-  }
-
-  if (changes[CORS_ENABLED_STORAGE_KEY]) {
-    corsEnabled = changes[CORS_ENABLED_STORAGE_KEY].newValue === Enabled.YES;
-  }
-
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== STORAGE_AREA) return;
   if (changes[MCP_ENABLED_STORAGE_KEY]) {
-    setMcpBridgeEnabled(changes[MCP_ENABLED_STORAGE_KEY].newValue === Enabled.YES);
+    setMcpBridgeEnabled(changes[MCP_ENABLED_STORAGE_KEY].newValue !== Enabled.NO);
   }
-
-  csmInstance.get(
-    {
-      [JSON_CONFIG]: {
-        0: {
-          [PROXY_STORAGE_KEY]: [],
-          [CORS_STORAGE]: [],
-        },
-      },
-    },
-    (result: any) => {
-      if (result && result[JSON_CONFIG]) {
-        conf = result[JSON_CONFIG];
-        setActiveGroups(getActiveGroups(conf));
-      }
-      applyRules();
-    }
-  );
+  if (RULE_STORAGE_KEYS.some((key) => key in changes)) {
+    void reloadAndLogErrors();
+  }
 });
 
 csmInstance.get(
   { [MCP_ENABLED_STORAGE_KEY]: Enabled.YES },
   (result: any) => {
     setMcpBridgeEnabled(result[MCP_ENABLED_STORAGE_KEY] === Enabled.YES);
-  }
-);
-
-// 启动时应用一次规则
-csmInstance.get(
-  {
-    [JSON_CONFIG]: {
-      0: {
-        [PROXY_STORAGE_KEY]: [],
-        [CORS_STORAGE]: [],
-      },
-    },
-  },
-  async (result: any) => {
-    if (result && result[JSON_CONFIG]) {
-      conf = result[JSON_CONFIG];
-      setActiveGroups(getActiveGroups(conf));
-    }
-    switchState = (await getChecked()) as Enabled;
-    applyRules();
   }
 );
 
@@ -282,14 +166,21 @@ function setActionIcon(enabled: boolean): void {
 
 /** 图标角标上显示的规则数：转发规则 + 请求头规则 + dev 映射 */
 function countActiveRules(): number {
-  return activeGroups.reduce(
-    (total, group) =>
-      total +
+  const total = activeGroups.reduce(
+    (sum, group) =>
+      sum +
       (group.proxy?.length || 0) +
       (group.headers?.length || 0) +
       (group.dev?.length || 0),
     0
   );
+  // 只算真正生效的：被跳过的规则不计入（一条 dev 映射展开的多条浏览器规则只算一次）
+  const skipped = new Set(
+    (getLastRuleApplyResult()?.skipped || [])
+      .filter((item) => ["proxy", "headers", "dev"].includes(item.kind))
+      .map((item) => `${item.group}/${item.kind}/${item.index}`)
+  );
+  return Math.max(0, total - skipped.size);
 }
 
 function setActionTitle(title: string): void {
@@ -351,22 +242,51 @@ function recordUrl(url: string): void {
 }
 
 // 「启用清除缓存」打开时，只在请求命中了当前规则时才清缓存，保证被转发的资源
-// 不被旧缓存顶替。此前对所有网站的每个请求都清，会让全部站点失去缓存并占用 CPU。
+// 不被旧缓存顶替。只清命中请求所在站点和规则的目标站点：不加 origins 的话，
+// 浏览器里所有网站一周内的缓存都会被清掉。
 // clearRunning 防止并发重入，最小间隔避免同一页面的一批请求反复触发。
 const CLEAR_CACHE_MIN_INTERVAL = 1000;
-let lastClearCacheAt = 0;
+const lastClearCacheAt = new Map<string, number>();
 
-function clearCache(): void {
+/** 只收 http(s) 站点：file:// 等的 origin 是 "null"，会让整次清理失败 */
+function webOrigin(url: string): string | null {
+  try {
+    const { origin, protocol } = new URL(url);
+    return /^https?:$/.test(protocol) ? origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearCache(url: string): void {
+  const origin = webOrigin(url) ?? url;
   const now = Date.now();
-  if (clearRunning || now - lastClearCacheAt < CLEAR_CACHE_MIN_INTERVAL) {
+  if (
+    clearRunning ||
+    now - (lastClearCacheAt.get(origin) ?? 0) < CLEAR_CACHE_MIN_INTERVAL
+  ) {
     return;
   }
-  lastClearCacheAt = now;
+  const origins = [
+    ...new Set(
+      [url, ...resolveRedirects(url)]
+        .map(webOrigin)
+        .filter((item): item is string => item !== null)
+    ),
+  ];
+  if (origins.length === 0) return;
+  lastClearCacheAt.set(origin, now);
   clearRunning = true;
-  const oneWeekAgo = Date.now() - MILLISECONDS_PER_WEEK;
-  chrome.browsingData.removeCache({ since: oneWeekAgo }, () => {
-    clearRunning = false;
-  });
+  chrome.browsingData.removeCache(
+    {
+      since: now - MILLISECONDS_PER_WEEK,
+      origins: origins as [string, ...string[]],
+    },
+    () => {
+      void chrome.runtime.lastError;
+      clearRunning = false;
+    }
+  );
 }
 
 try {
@@ -380,7 +300,7 @@ try {
           clearCacheEnabled &&
           matchesActiveRule(details.url)
         ) {
-          clearCache();
+          clearCache(details.url);
         }
       },
       { urls: [ALL_URLS] }
@@ -395,10 +315,11 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     sendResponse({ urls: recentUrls.slice() });
   }
   if (request && request.action === "getRuleStatus") {
-    sendResponse({ status: getLastRuleApplyResult() });
+    // 后台刚被这条消息唤醒时规则还没应用完，等结果出来再答复
+    void initialApply.then(() =>
+      sendResponse({ status: getLastRuleApplyResult() })
+    );
+    return true;
   }
-  return true;
+  return false;
 });
-
-// check when extension is loaded
-setIcon();

@@ -11,6 +11,7 @@ const INSTALL_DIRECTORY = process.env.XSWITCH_MCP_INSTALL_DIR || path.join(os.ho
 const RUNTIME_DIRECTORY = path.join(INSTALL_DIRECTORY, "runtime");
 const NATIVE_HOST_SCRIPT = path.join(RUNTIME_DIRECTORY, "native-host.js");
 const MCP_SERVER_SCRIPT = path.join(RUNTIME_DIRECTORY, "server.js");
+const MCP_SERVER_LAUNCHER = path.join(INSTALL_DIRECTORY, "mcp-server");
 
 /** @param {string[]} argv */
 function parseArgs(argv) {
@@ -23,14 +24,19 @@ function parseArgs(argv) {
     userDataDir: undefined,
     uninstall: false,
   };
+  // 参数写了但漏了值时要报错，不能悄悄装到默认目录
+  let userDataDirGiven = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "install") continue;
     if (arg === "uninstall") options.uninstall = true;
     else if (arg === "--browser") options.browser = argv[++index];
     else if (arg === "--extension-id") options.extensionId = argv[++index];
-    else if (arg === "--user-data-dir") options.userDataDir = argv[++index];
-    else if (arg.startsWith("--user-data-dir=")) {
+    else if (arg === "--user-data-dir") {
+      userDataDirGiven = true;
+      options.userDataDir = argv[++index];
+    } else if (arg.startsWith("--user-data-dir=")) {
+      userDataDirGiven = true;
       options.userDataDir = arg.slice("--user-data-dir=".length);
     } else if (arg === "--uninstall") options.uninstall = true;
     else if (arg === "--help" || arg === "-h") {
@@ -58,7 +64,7 @@ Examples:
   if (options.extensionId && !/^[a-p]{32}$/.test(options.extensionId)) {
     throw new Error("extension-id must be a 32-character Chrome extension ID");
   }
-  if (options.userDataDir !== undefined && !options.userDataDir) {
+  if (userDataDirGiven && !options.userDataDir) {
     throw new Error("--user-data-dir requires a non-empty path");
   }
   return options;
@@ -121,17 +127,42 @@ function shellQuote(value) {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
-function createLauncher() {
-  fs.mkdirSync(INSTALL_DIRECTORY, { recursive: true, mode: 0o700 });
-  fs.chmodSync(INSTALL_DIRECTORY, 0o700);
-  const launcher = path.join(INSTALL_DIRECTORY, "native-host");
+/**
+ * 写一个启动脚本。优先用安装时的 Node；它被删掉或换了版本（nvm 等）后
+ * 退回到常见位置的 node，而不是让桥接悄悄失效。浏览器启动 native host 时
+ * PATH 很短，所以要补上 Homebrew 等目录。
+ * @param {string} name
+ * @param {string} script
+ */
+function writeLauncher(name, script) {
+  const launcher = path.join(INSTALL_DIRECTORY, name);
+  const reinstall = "npx --yes xswitch-mcp install --extension-id <extension-id>";
   fs.writeFileSync(
     launcher,
-    `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(NATIVE_HOST_SCRIPT)}\n`,
+    [
+      "#!/bin/sh",
+      `NODE=${shellQuote(process.execPath)}`,
+      'if [ ! -x "$NODE" ]; then',
+      '  PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.volta/bin:$PATH"',
+      '  NODE="$(command -v node)" || {',
+      `    echo ${shellQuote(`[xswitch-mcp] Node.js not found (installed with ${process.execPath}). Install Node.js 20+ and re-run: ${reinstall}`)} >&2`,
+      "    exit 1",
+      "  }",
+      "fi",
+      `exec "$NODE" ${shellQuote(script)} "$@"`,
+      "",
+    ].join("\n"),
     { encoding: "utf8", mode: 0o700 }
   );
   fs.chmodSync(launcher, 0o700);
   return launcher;
+}
+
+function createLaunchers() {
+  fs.mkdirSync(INSTALL_DIRECTORY, { recursive: true, mode: 0o700 });
+  fs.chmodSync(INSTALL_DIRECTORY, 0o700);
+  writeLauncher("mcp-server", MCP_SERVER_SCRIPT);
+  return writeLauncher("native-host", NATIVE_HOST_SCRIPT);
 }
 
 function installRuntime() {
@@ -164,7 +195,7 @@ if (options.uninstall) {
 }
 
 installRuntime();
-const launcher = createLauncher();
+const launcher = createLaunchers();
 const manifest = {
   name: HOST_NAME,
   description: "Secure local bridge between XSwitch and its MCP server",
@@ -183,8 +214,8 @@ console.log(
     {
       mcpServers: {
         xswitch: {
-          command: process.execPath,
-          args: [MCP_SERVER_SCRIPT],
+          command: MCP_SERVER_LAUNCHER,
+          args: [],
         },
       },
     },

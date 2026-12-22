@@ -25,6 +25,58 @@ function enqueueUpdate<T>(task: () => Promise<T>): Promise<T> {
   return result;
 }
 
+function skipEntry(entry: RuleEntry, reason: string): SkippedRule {
+  return {
+    kind: entry.kind,
+    index: entry.index,
+    pattern: entry.pattern,
+    ...(entry.group === undefined ? {} : { group: entry.group }),
+    reason,
+  };
+}
+
+/** 浏览器拒绝某条规则时的报错，都以 "Rule with id N" 指明是哪一条 */
+const REJECTED_RULE_REG = /Rule with id (\d+)\b/;
+
+function describeRejection(message: string): string {
+  if (/non-ascii/i.test(message)) {
+    return "正则里不能直接写中文等非 ASCII 字符，请换成浏览器地址里实际的编码形式（如 %E4%B8%AD，中文域名写 xn-- 开头的形式）";
+  }
+  if (/header value/i.test(message)) return "请求头或响应头的值不合法（如含有换行）";
+  if (/regexSubstitution/.test(message)) return "替换结果不是浏览器能接受的写法";
+  return `浏览器拒绝了这条规则：${message}`;
+}
+
+/**
+ * 写入规则。浏览器对整批规则要么全收要么全拒，所以被点名拒绝的那条要
+ * 剔除后重试，避免一条写错让其余规则全部失效。返回实际写入的规则。
+ */
+async function applyEntries(
+  entries: RuleEntry[],
+  removeRuleIds: number[],
+  skipped: SkippedRule[]
+): Promise<RuleEntry[]> {
+  let remaining = entries;
+  for (;;) {
+    if (removeRuleIds.length === 0 && remaining.length === 0) return remaining;
+    try {
+      // Chrome 会先应用 removeRuleIds 再应用 addRules，单次调用即可避免 id 冲突
+      await chrome.declarativeNetRequest.updateDynamicRules({
+        removeRuleIds,
+        addRules: remaining.map((entry) => entry.rule),
+      });
+      return remaining;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const rejectedId = Number(REJECTED_RULE_REG.exec(message)?.[1]);
+      const rejected = remaining.find((entry) => entry.rule.id === rejectedId);
+      if (!rejected) throw error;
+      skipped.push(skipEntry(rejected, describeRejection(message)));
+      remaining = remaining.filter((entry) => entry !== rejected);
+    }
+  }
+}
+
 /**
  * 逐条确认正则能被浏览器的 RE2 引擎接受。
  * JS 能编译但 RE2 不支持的写法（前瞻、反向引用等）会让整批更新失败，
@@ -50,16 +102,14 @@ async function dropUnsupportedRegexRules(
         kept.push(entry);
         continue;
       }
-      skipped.push({
-        kind: entry.kind,
-        index: entry.index,
-        pattern: entry.pattern,
-        ...(entry.group === undefined ? {} : { group: entry.group }),
-        reason:
+      skipped.push(
+        skipEntry(
+          entry,
           result.reason === "memoryLimitExceeded"
             ? "正则过于复杂，超出浏览器限制"
-            : "浏览器不支持该正则写法（如前瞻、反向引用）",
-      });
+            : "浏览器不支持该正则写法（如前瞻、反向引用）"
+        )
+      );
     } catch {
       kept.push(entry);
     }
@@ -93,16 +143,8 @@ export function updateDeclarativeNetRequestRules(
           skipped
         );
       }
-      const addRules = entries.map((entry) => entry.rule);
-
-      // Chrome 会先应用 removeRuleIds 再应用 addRules，单次调用即可避免 id 冲突
-      if (removeRuleIds.length > 0 || addRules.length > 0) {
-        await chrome.declarativeNetRequest.updateDynamicRules({
-          removeRuleIds,
-          addRules,
-        });
-      }
-      result = { ok: true, ruleCount: addRules.length, skipped };
+      const applied = await applyEntries(entries, removeRuleIds, skipped);
+      result = { ok: true, ruleCount: applied.length, skipped };
     } catch (error) {
       console.error(
         "[XSwitch] Failed to update declarativeNetRequest rules:",

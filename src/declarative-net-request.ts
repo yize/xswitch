@@ -20,6 +20,8 @@ interface IForwardConfig {
 export interface GroupConfig extends IForwardConfig {
   id?: string;
   pages?: unknown;
+  /** 规则文本解析不了的原因；存在时该分组没有任何规则生效 */
+  invalid?: string;
 }
 
 export interface RuleEntry {
@@ -95,6 +97,61 @@ function isValidRegex(pattern: string): boolean {
   }
 }
 
+const NON_ASCII_REG = /[\u0080-\uffff]/;
+
+/** 路径、参数里的中文等字符在地址里是 UTF-8 百分号编码 */
+function encodeNonAscii(text: string): string {
+  return text.replace(/[\u0080-\uffff]+/g, (chars) => encodeURIComponent(chars));
+}
+
+/** 中文域名在地址里是 punycode（xn--…） */
+function toAsciiHost(host: string): string {
+  if (!NON_ASCII_REG.test(host)) return host;
+  try {
+    return new URL(`http://${host}`).host;
+  } catch {
+    return host;
+  }
+}
+
+/** 把"域名[/路径]"写法转成地址里实际出现的形式 */
+function toAsciiHostAndPath(value: string): string {
+  const slash = value.indexOf("/");
+  return slash < 0
+    ? toAsciiHost(value)
+    : toAsciiHost(value.slice(0, slash)) + encodeNonAscii(value.slice(slash));
+}
+
+/**
+ * 浏览器只用地址的编码形式匹配，规则里直接写中文永远匹配不上（还会被拒绝），
+ * 所以纯字符串匹配串里的中文按地址的编码规则转换，返回所有可能的写法。
+ * 不带协议的"例子.com/a.js"分不清开头是域名还是文件名（文件.js），两种都要。
+ */
+export function toAsciiLiterals(literal: string): string[] {
+  if (!NON_ASCII_REG.test(literal)) return [literal];
+  const url = /^((?:[a-z][a-z0-9+.-]*:)?\/\/)([^/?#]*)([\s\S]*)$/i.exec(literal);
+  if (url) return [url[1] + toAsciiHost(url[2]) + encodeNonAscii(url[3])];
+  const variants = [encodeNonAscii(literal)];
+  const first = literal.split(/[/?#]/)[0];
+  if (first.includes(".") && NON_ASCII_REG.test(first)) {
+    variants.unshift(toAsciiHostAndPath(literal));
+  }
+  return [...new Set(variants)];
+}
+
+/** URL 里不会有空白字符，匹配串里误输入的空白一律忽略 */
+function stripWhitespace(str: string): string {
+  return str.replace(/\s+/g, "");
+}
+
+/**
+ * 整理替换目标：普通地址去掉空白；data: 地址里的空白是内容的一部分，只去首尾。
+ */
+function normalizeTarget(to: string): string {
+  const trimmed = to.trim();
+  return /^data:/i.test(trimmed) ? trimmed : stripWhitespace(trimmed);
+}
+
 /**
  * 将原始模式转换为 RE2 兼容的 regexFilter。
  *
@@ -102,21 +159,35 @@ function isValidRegex(pattern: string): boolean {
  * - 正则规则：按 JS 正则原样传递，仅把 XSwitch 约定的 `??`
  *   组合加载标记转义成字面量 `\?\?`（与旧 forward 逻辑一致）。
  */
-function convertToRe2Pattern(pattern: string): string {
+function convertToRe2Pattern(input: string): string {
+  const pattern = stripWhitespace(input);
   if (isRegexRule(pattern)) {
     return pattern.replace(/\?\?/g, "\\?\\?");
   }
-  return escapeRe2Literal(pattern);
+  const variants = toAsciiLiterals(pattern).map(escapeRe2Literal);
+  return variants.length === 1 ? variants[0] : `(?:${variants.join("|")})`;
+}
+
+/** 正则里的捕获组数量；pattern 必须已通过 isValidRegex */
+function countCaptureGroups(pattern: string): number {
+  return new RegExp(`${pattern}|`).exec("")!.length - 1;
 }
 
 /**
  * 将目标 URL 转换为 RE2 兼容的替换模式。
  * DNR 的 regexSubstitution 用 \1..\9 引用捕获组，且 \ 需要转义。
+ * 只转换确实存在的捕获组，其余 $N 按字面量保留（与 JS replace 一致）；
+ * 引用不存在的捕获组会被浏览器拒绝。
  */
-function convertToRe2Substitution(targetUrl: string): string {
+function convertToRe2Substitution(
+  targetUrl: string,
+  groupCount: number
+): string {
   return targetUrl
     .replace(/\\/g, "\\\\") // 先转义字面量反斜杠
-    .replace(/\$(\d)/g, "\\$1"); // 再把 $1..$9 转成 \1..\9
+    .replace(/\$([1-9])/g, (match, group: string) =>
+      Number(group) <= groupCount ? `\\${group}` : match
+    );
 }
 
 /**
@@ -130,11 +201,24 @@ function convertToRe2Substitution(targetUrl: string): string {
  */
 export function isSelfMatchingRule(from: string, to: string): boolean {
   if (!isRegexRule(from)) {
-    return to !== from && to.includes(from);
+    // 浏览器匹配时不区分大小写，/App → /app/v2 同样会循环
+    const source = from.toLowerCase();
+    const target = to.toLowerCase();
+    const at = target.indexOf(source);
+    if (at < 0 || target === source) return false;
+    // 整段替换时，再次匹配会把目标里匹配串之前的部分换成目标本身：
+    // 匹配串正好在目标末尾时结果不变，不会循环
+    if (needsUrlStartAnchor(from, to)) {
+      return at + source.length !== target.length;
+    }
+    return true;
   }
   let regex: RegExp;
   try {
-    regex = new RegExp(convertToRe2Pattern(from), "i");
+    regex = new RegExp(
+      anchorToUrlStart(from, convertToRe2Pattern(from), to),
+      "i"
+    );
   } catch {
     return false;
   }
@@ -144,6 +228,28 @@ export function isSelfMatchingRule(from: string, to: string): boolean {
     const once = to.replace(/\$(\d)/g, sample);
     return regex.test(once) && once.replace(regex, replacement) !== once;
   });
+}
+
+/** 目标是带协议的完整地址（http://…、data:…） */
+function isAbsoluteTarget(to: string): boolean {
+  // localhost:3000、a.com:8080/x 里的冒号后面是端口，不是协议
+  return /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:data|blob|about):)/i.test(to);
+}
+
+/**
+ * 浏览器只替换匹配到的那一段。目标是完整地址而匹配串只是地址的一部分时，
+ * ["/app.js", "http://localhost:3000/app.js"] 会拼出 https://cdn.comhttp://localhost…，
+ * 浏览器会直接忽略这种无效地址，规则看起来就是没生效。这种情况要把匹配串
+ * 之前的部分一起换掉。已经从地址开头匹配的写法（完整地址、^、(.*)、.*）不用处理。
+ */
+function needsUrlStartAnchor(from: string, to: string): boolean {
+  if (!isAbsoluteTarget(to)) return false;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(from)) return false;
+  return !isRegexRule(from) || !/^(?:\^|\(\.\*\)|\.\*)/.test(from);
+}
+
+function anchorToUrlStart(from: string, filter: string, to: string): string {
+  return needsUrlStartAnchor(from, to) ? `^.*?(?:${filter})` : filter;
 }
 
 function escapeRe2Class(ch: string): string {
@@ -161,8 +267,8 @@ export function buildGuardedLiteralRedirect(
   from: string,
   to: string
 ): { regexFilter: string; regexSubstitution: string } | null {
-  const at = to.indexOf(from);
-  if (at < 0 || to === from) return null;
+  const at = to.toLowerCase().indexOf(from.toLowerCase());
+  if (at < 0 || to.length === from.length) return null;
   const prefix = to.slice(0, at);
   const suffix = to.slice(at + from.length);
   const target = to.replace(/\\/g, "\\\\");
@@ -229,6 +335,7 @@ export function resolvePageHosts(pages: unknown): string[] | undefined {
     } else {
       host = host.split("/")[0].replace(/:\d+$/, "");
     }
+    host = toAsciiHost(host);
     if (/^[a-z0-9.-]+$/.test(host) && !hosts.includes(host)) hosts.push(host);
   });
   return hosts;
@@ -241,6 +348,15 @@ function scopeCondition(
   return hosts && hosts.length > 0
     ? { ...condition, initiatorDomains: hosts }
     : condition;
+}
+
+/** 一条有效的转发规则：[非空匹配串, 替换串] */
+function isProxyRule(rule: unknown): rule is [string, string] {
+  return (
+    Array.isArray(rule) &&
+    typeof rule[0] === "string" &&
+    typeof rule[1] === "string"
+  );
 }
 
 /**
@@ -264,13 +380,22 @@ function buildProxyEntries(
 
   if (config.proxy && config.proxy.length > 0) {
     config.proxy.forEach((rule, index) => {
-      // rule[1] 必须是字符串才是一条有效的转发规则
-      if (!rule || !rule[0] || typeof rule[1] !== "string") {
+      if (!isProxyRule(rule)) {
+        // 少写一层括号时 rule 是字符串，不能把它的前两个字符当成规则
+        if (rule) {
+          skipped?.push({
+            kind: "proxy",
+            index,
+            reason: '每条转发规则要写成 ["匹配串", "替换串"]',
+          });
+        }
         return;
       }
+      const from = stripWhitespace(rule[0]);
+      const to = normalizeTarget(rule[1]);
+      if (!from) return;
 
-      let regexFilter = convertToRe2Pattern(rule[0]);
-      let regexSubstitution = convertToRe2Substitution(rule[1]);
+      let regexFilter = convertToRe2Pattern(from);
 
       if (!isValidRegex(regexFilter)) {
         console.warn(`[XSwitch] Skip invalid proxy rule: ${rule[0]}`);
@@ -283,14 +408,23 @@ function buildProxyEntries(
         return;
       }
 
+      let regexSubstitution = convertToRe2Substitution(
+        to,
+        countCaptureGroups(regexFilter)
+      );
+      const selfMatching = isSelfMatchingRule(from, to);
       const guarded =
-        !isRegexRule(rule[0]) && isSelfMatchingRule(rule[0], rule[1])
-          ? buildGuardedLiteralRedirect(rule[0], rule[1])
+        !isRegexRule(from) && selfMatching && !needsUrlStartAnchor(from, to)
+          ? buildGuardedLiteralRedirect(from, to)
           : null;
       if (guarded) {
         regexFilter = guarded.regexFilter;
         regexSubstitution = guarded.regexSubstitution;
-      } else if (isSelfMatchingRule(rule[0], rule[1])) {
+      } else if (!to) {
+        // 浏览器不接受空的替换结果，改为保留匹配串之前的内容来实现"删掉这一段"
+        regexFilter = `^(.*?)(?:${regexFilter})`;
+        regexSubstitution = "\\1";
+      } else if (selfMatching) {
         console.warn(`[XSwitch] Skip self-matching proxy rule: ${rule[0]}`);
         skipped?.push({
           kind: "proxy",
@@ -300,6 +434,8 @@ function buildProxyEntries(
             "替换后的地址仍会命中这条规则，会无限重定向。请让匹配串更具体，或让替换结果不再包含匹配串",
         });
         return;
+      } else {
+        regexFilter = anchorToUrlStart(from, regexFilter, to);
       }
 
       rules.push({
@@ -365,7 +501,14 @@ function buildCorsEntries(
         }
         match = { regexFilter };
       } else {
-        match = { urlFilter: `||${domain}` };
+        // 带协议或以符号开头的写法（https://a.com、//a.com）没法按域名锚定，按子串匹配
+        const target = stripWhitespace(domain);
+        const isDomain = /^[^/:]/.test(target) && !target.includes("://");
+        match = {
+          urlFilter: isDomain
+            ? `||${toAsciiHostAndPath(target)}`
+            : toAsciiLiterals(target)[0],
+        };
       }
 
       // 添加 CORS 响应头规则
@@ -546,7 +689,9 @@ export function buildEntries(
     const groupEntries: RuleEntry[] = [];
     const hosts = resolvePageHosts(group.pages);
 
-    if (hosts && hosts.length === 0) {
+    if (group.invalid) {
+      groupSkipped.push({ kind: "config", index: 0, reason: group.invalid });
+    } else if (hosts && hosts.length === 0) {
       // 写了 pages 但没有合法域名：宁可不生效，也不能退化成对所有页面生效
       groupSkipped.push({
         kind: "pages",
@@ -589,6 +734,57 @@ export function buildEntries(
   return entries;
 }
 
+/** 把浏览器规则的替换串（\1、\\）转成 JS replace 的写法（$1、\） */
+function toJsReplacement(substitution: string): string {
+  return substitution
+    .replace(/\$/g, "$$$$")
+    .replace(/\\(\d|\\)/g, (_m, ch: string) => (ch === "\\" ? "\\" : `$${ch}`));
+}
+
+/**
+ * 按当前规则模拟浏览器的重定向，返回一个请求依次会被转去的地址（不含自身）。
+ * 清缓存时用它找出目标站点：目标可能写成 localhost:3000、只替换一段主机名等，
+ * 事先从规则文本里看不出是哪个站点，按请求实际算一遍最准。
+ */
+export function createRedirectResolver(
+  groups: GroupConfig[]
+): (url: string) => string[] {
+  const redirects: Array<{
+    regex: RegExp;
+    replacement: string;
+    priority: number;
+  }> = [];
+  buildEntries(groups, false, []).forEach(({ rule }) => {
+    const substitution = rule.action.redirect?.regexSubstitution;
+    const filter = rule.condition.regexFilter;
+    if (substitution === undefined || !filter) return;
+    try {
+      redirects.push({
+        regex: new RegExp(filter, "i"),
+        replacement: toJsReplacement(substitution),
+        priority: rule.priority ?? 1,
+      });
+    } catch {
+      // JS 不支持的写法浏览器多半也不会接受
+    }
+  });
+  // 与浏览器一致：优先级高的先用（dev 映射高于转发规则），同优先级按声明顺序
+  redirects.sort((a, b) => b.priority - a.priority);
+  return (url: string) => {
+    const chain: string[] = [];
+    let current = url;
+    for (let hop = 0; hop < 5; hop += 1) {
+      const redirect = redirects.find(({ regex }) => regex.test(current));
+      if (!redirect) break;
+      const next = current.replace(redirect.regex, redirect.replacement);
+      if (next === current || chain.includes(next)) break;
+      chain.push(next);
+      current = next;
+    }
+    return chain;
+  };
+}
+
 /**
  * 生成"这个请求是否会被当前规则处理"的判断函数。
  * 用于只在真正命中规则时才清缓存，而不是对所有网站的所有请求都清。
@@ -603,7 +799,9 @@ export function createRequestMatcher(
   const addPattern = (pattern: unknown) => {
     if (typeof pattern !== "string" || !pattern) return;
     if (!isRegexRule(pattern)) {
-      literals.push(pattern);
+      toAsciiLiterals(stripWhitespace(pattern)).forEach((literal) => {
+        if (literal) literals.push(literal.toLowerCase());
+      });
       return;
     }
     try {
@@ -615,7 +813,7 @@ export function createRequestMatcher(
 
   groups.forEach((group) => {
     (group.proxy || []).forEach((rule) => {
-      if (rule && typeof rule[1] === "string") addPattern(rule[0]);
+      if (isProxyRule(rule)) addPattern(rule[0]);
     });
     (Array.isArray(group.headers) ? group.headers : []).forEach((item) => {
       addPattern((item as { match?: unknown } | null)?.match);
@@ -633,8 +831,13 @@ export function createRequestMatcher(
   if (literals.length + regexes.length + origins.length === 0) {
     return () => false;
   }
-  return (url: string) =>
-    origins.some((origin) => url.startsWith(origin)) ||
-    literals.some((literal) => url.includes(literal)) ||
-    regexes.some((regex) => regex.test(url));
+  return (url: string) => {
+    // 与浏览器一致：匹配不区分大小写
+    const lowerUrl = url.toLowerCase();
+    return (
+      origins.some((origin) => url.startsWith(origin)) ||
+      literals.some((literal) => lowerUrl.includes(literal)) ||
+      regexes.some((regex) => regex.test(url))
+    );
+  };
 }

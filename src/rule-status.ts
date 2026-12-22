@@ -7,12 +7,13 @@
  */
 
 export interface SkippedRule {
-  kind: "proxy" | "cors" | "dev" | "headers" | "pages";
+  /** config 表示整个分组的规则文本解析不了 */
+  kind: "proxy" | "cors" | "dev" | "headers" | "pages" | "config";
   /** 所在规则分组的 id */
   group?: string;
   /** 在该分组对应数组里的下标 */
   index: number;
-  /** 规则的匹配串（dev 映射、pages 没有） */
+  /** 规则的匹配串（dev 映射、pages、config 没有） */
   pattern?: string;
   reason: string;
 }

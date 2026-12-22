@@ -7,9 +7,10 @@ import {
   exportRules,
   getChecked,
   getOptions,
-  importRules,
   setChecked,
   setOptions,
+  withStorageLock,
+  writeImportedRules,
   type RuleExport,
 } from "./chrome-storage";
 import { MCP_BACKUPS_STORAGE_KEY } from "./constants";
@@ -99,9 +100,10 @@ export async function removeBackup(id: string): Promise<void> {
   await setBackups((await getBackups()).filter((backup) => backup.id !== id));
 }
 
+/** 调用方须已持有 withStorageLock */
 export async function restoreBackupState(backup: McpBackup): Promise<void> {
   const options = await getOptions();
-  await importRules(backup.state.rules, "overwrite");
+  await writeImportedRules(backup.state.rules, "overwrite");
   await setChecked(backup.state.extension_enabled);
   await setOptions({
     clearCacheEnabled: backup.state.clear_cache_enabled,
@@ -135,7 +137,7 @@ async function recoverPendingBackup(): Promise<void> {
 
 export function ensureBackupRecovery(): Promise<void> {
   if (!recoveryPromise) {
-    recoveryPromise = recoverPendingBackup().catch((error) => {
+    recoveryPromise = withStorageLock(recoverPendingBackup).catch((error) => {
       recoveryPromise = null;
       throw error;
     });

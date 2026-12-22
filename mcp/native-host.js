@@ -66,6 +66,12 @@ function connect() {
   });
 }
 
+function stop() {
+  stopped = true;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  socket?.end();
+}
+
 process.stdin.on("data", (chunk) => {
   try {
     for (const message of nativeDecoder.push(chunk)) {
@@ -77,13 +83,11 @@ process.stdin.on("data", (chunk) => {
     log(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
     process.stdin.destroy();
+    // destroy 不会触发 end；不断开 socket 的话进程会一直挂着，扩展也不知道要重连
+    stop();
   }
 });
 
-process.stdin.on("end", () => {
-  stopped = true;
-  if (reconnectTimer) clearTimeout(reconnectTimer);
-  socket?.end();
-});
+process.stdin.on("end", stop);
 
 connect();

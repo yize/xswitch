@@ -38,4 +38,20 @@ describe("MCP bridge protocol", () => {
     expect(decoder.push(input.subarray(0, splitAt))).toEqual([]);
     expect(decoder.push(input.subarray(splitAt))).toEqual([{ name: "中文规则" }]);
   });
+
+  it("accepts large messages from the extension, like the state of many rules", () => {
+    const line = encodeJsonLine({ value: "x".repeat(3_000_000) });
+    expect(new JsonLineDecoder().push(line + line)).toHaveLength(2);
+    const frame = Buffer.from(JSON.stringify({ value: "y".repeat(3_000_000) }));
+    const header = Buffer.alloc(4);
+    header.writeUInt32LE(frame.length, 0);
+    expect(new NativeMessageDecoder().push(Buffer.concat([header, frame]))).toHaveLength(1);
+  });
+
+  it("still rejects runaway input and messages Chrome would refuse", () => {
+    expect(() => new JsonLineDecoder().push("x".repeat(64 * 1024 * 1024 + 1))).toThrow(
+      "64 MiB"
+    );
+    expect(() => encodeNativeMessage({ value: "x".repeat(1024 * 1024) })).toThrow("1 MB");
+  });
 });

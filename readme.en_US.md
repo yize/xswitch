@@ -121,7 +121,9 @@ Rules are executed by the browser's native `declarativeNetRequest` engine, which
 - Credentialed cross-origin requests (`withCredentials` / `credentials: "include"`) cannot be allowed through `cors`; "Preview without deploying" below avoids cross-origin requests altogether
 - A preflight that returns a non-2xx status cannot be fixed; request methods and response bodies cannot be changed
 - After a redirect to another domain, cookies of the original domain are not sent and the browser drops `Authorization` (use `headers` to restore it)
-- "Clear cache" now only triggers when a request hits a rule, so other sites keep their cache
+- "Clear cache" only triggers when a request hits a rule, and only clears the site of that request and the sites rules redirect to; other sites keep their cache
+- Chinese (non-ASCII) domains and paths in plain-string matches are converted to their encoded URL form automatically; in a regex, write the encoded form (e.g. `%E4%B8%AD`) or the rule is skipped
+- Only the matched part of a URL is replaced. When the replacement is a full address (with a scheme) and the match is only part of the URL, everything up to and including the match is replaced and the rest (such as `?v=1`) is kept
 
 ## Preview without deploying: run local code on a live page
 
@@ -181,7 +183,7 @@ MCP is enabled by default and can be disconnected from the settings page at any 
 
 Write responses include `rule_status`: whether the browser actually accepted the rules, how many are active, and which rules were skipped and why (for example an unsupported regex). If the browser rejects the whole rule set, the write is rolled back and an error is returned.
 
-Only one AI session can be connected to XSwitch at a time. A second session's MCP server exits with an error on startup; close the first session (or stop its xswitch MCP server) and reconnect.
+Only one AI session can be connected to XSwitch at a time. A second session's MCP server still starts, but its tool calls report that another session is connected; close the first session (or stop its xswitch MCP server) and call the tool again, no reconnect needed.
 
 Every MCP write saves a complete snapshot in the extension before changing data. Failed writes or validation are rolled back automatically, while the 10 most recent successful snapshots are retained. Backup contents are never returned by the listing tool or sent off the local machine.
 

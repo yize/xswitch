@@ -170,8 +170,8 @@ describe("dev loader", () => {
     const source = buildDevLoaderSource("http://localhost:5173/static/dist/");
     expect(source).toContain('"http://localhost:5173/static/dist/"');
     expect(source).toContain('"http://localhost:5173"');
-    // 加载器以模块脚本运行（顶层 await）；包进 async 函数做语法检查
-    expect(() => new Function(`return (async () => {${source}})`)).not.toThrow();
+    // 线上入口可能是普通脚本：不能用顶层 await 等只有模块脚本才支持的语法
+    expect(() => new Function(source)).not.toThrow();
   });
 
   test("is delivered as a data: URL without raw backslashes or dollar refs", () => {

@@ -79,6 +79,12 @@ describe("XSwitch MCP installer", () => {
     expect(install.stdout).toContain(manifestPath);
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     expect(manifest.path).toBe(path.join(installDirectory, "native-host"));
+    // MCP 客户端配置指向安装目录里的启动脚本，而不是某个具体的 node 路径
+    const serverLauncher = path.join(installDirectory, "mcp-server");
+    expect(install.stdout).toContain(JSON.stringify(serverLauncher));
+    for (const launcher of [manifest.path, serverLauncher]) {
+      expect(fs.statSync(launcher).mode & 0o777).toBe(0o700);
+    }
     expect(manifest.allowed_origins).toEqual([
       `chrome-extension://${EXTENSION_ID}/`,
     ]);
@@ -176,5 +182,55 @@ describe("XSwitch MCP installer", () => {
     expect(result.stderr).toContain(
       "--user-data-dir requires a non-empty path"
     );
+  });
+
+  it("rejects --user-data-dir with a missing value instead of using the default", () => {
+    const sandbox = createSandbox();
+    const manifestPath = path.join(sandbox, "manifest.json");
+    const result = runInstaller(
+      ["install", "--extension-id", EXTENSION_ID, "--user-data-dir"],
+      {
+        XSWITCH_MCP_INSTALL_DIR: path.join(sandbox, "install"),
+        XSWITCH_MCP_MANIFEST_PATH: manifestPath,
+      }
+    );
+
+    expect(result.status).toBe(1);
+    expect(fs.existsSync(manifestPath)).toBe(false);
+  });
+
+  it("launchers fall back to another node when the install-time one is gone", () => {
+    const sandbox = createSandbox();
+    const installDirectory = path.join(sandbox, "install");
+    const install = runInstaller(
+      ["install", "--extension-id", EXTENSION_ID],
+      {
+        XSWITCH_MCP_INSTALL_DIR: installDirectory,
+        XSWITCH_MCP_MANIFEST_PATH: path.join(sandbox, "manifest.json"),
+      }
+    );
+    expect(install.status, install.stderr).toBe(0);
+    const launcher = path.join(installDirectory, "mcp-server");
+    const script = fs
+      .readFileSync(launcher, "utf8")
+      .replace(/^NODE=.*$/m, "NODE='/nonexistent/node'")
+      .replace(/^exec "\$NODE" .*$/m, `exec "$NODE" -e 'console.log("started")'`);
+    fs.writeFileSync(launcher, script);
+    fs.mkdirSync(path.join(sandbox, "bin"));
+    fs.symlinkSync(process.execPath, path.join(sandbox, "bin", "node"));
+
+    const found = spawnSync(launcher, [], {
+      encoding: "utf8",
+      env: { PATH: `${path.join(sandbox, "bin")}:/usr/bin:/bin`, HOME: sandbox },
+    });
+    expect(found.status, found.stderr).toBe(0);
+    expect(found.stdout).toContain("started");
+
+    const missing = spawnSync(launcher, [], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin", HOME: sandbox },
+    });
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain("Node.js not found");
   });
 });

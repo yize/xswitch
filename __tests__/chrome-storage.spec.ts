@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // 内存版 chrome.storage 桩：get 支持缺省值语义，failNext 可模拟一次 lastError。
 const runtime: { lastError?: { message: string } } = {};
@@ -56,6 +56,9 @@ const {
   removeUnusedItems,
   saveConfig,
   setConfigItems,
+  setOptions,
+  updateConfigItems,
+  importRules,
 } = await import("../src/chrome-storage");
 
 beforeEach(() => {
@@ -127,6 +130,86 @@ describe("错误处理", () => {
     failNext = true;
     await expect(saveConfig("{}", "0")).rejects.toEqual({
       message: "quota exceeded",
+    });
+  });
+});
+
+describe("选项", () => {
+  it("只写入传了的选项，不影响其余选项", async () => {
+    localArea._data.corsEnabled = "disabled";
+    localArea._data.mcpEnabled = "enabled";
+    await setOptions({ clearCacheEnabled: false });
+    expect(localArea._data).toEqual({
+      clearCacheEnabled: "disabled",
+      corsEnabled: "disabled",
+      mcpEnabled: "enabled",
+    });
+  });
+});
+
+describe("迁移 storage.sync 历史数据", () => {
+  const FLAG = "sync_storage_data_has_been_migarated_to_local";
+
+  async function migrate(sync: Record<string, unknown>) {
+    syncArea.clear();
+    Object.assign(syncArea._data, sync);
+    vi.resetModules();
+    await import("../src/chrome-storage");
+    await vi.waitFor(() =>
+      expect(localArea._data[FLAG]).toEqual({ migarated: true })
+    );
+  }
+
+  it("没有历史数据时只记标记，不覆盖已写入的配置", async () => {
+    const mine = { 0: '{"proxy":[["a","b"]]}' };
+    localArea._data.config_for_shown = structuredClone(mine);
+    await migrate({});
+    expect(localArea._data).toEqual({
+      [FLAG]: { migarated: true },
+      config_for_shown: mine,
+    });
+  });
+
+  it("按分组迁移，整串的旧格式归到默认分组", async () => {
+    await migrate({ config_for_shown: '{"proxy":[]}', config: { 0: { proxy: [] } } });
+    expect(localArea._data.config_for_shown).toEqual({ 0: '{"proxy":[]}' });
+    expect(localArea._data.config).toEqual({ 0: { proxy: [] } });
+  });
+});
+
+describe("并发写入", () => {
+  it("修改分组列表时基于最新列表，不会删掉别处刚建的分组", async () => {
+    await setConfigItems([{ id: "0", name: "Current", active: true }]);
+    const staleView = await getConfigItems();
+    // 面板读到列表之后，AI 新建了一个分组
+    await setConfigItems([...staleView, { id: "ai", name: "AI", active: true }]);
+    await updateConfigItems((list) =>
+      list.map((item) => (item.id === "0" ? { ...item, name: "改名" } : item))
+    );
+    expect((await getConfigItems()).map((item) => item.name)).toEqual(["改名", "AI"]);
+    expect(localArea._data.active_keys).toEqual(["0", "ai"]);
+  });
+
+  it("面板保存和整体导入交错发生时，双方的改动都保留", async () => {
+    await setConfigItems([{ id: "0", name: "Current", active: true }]);
+    await saveConfig("{}", "0");
+    const payload = {
+      type: "xswitch-rules" as const,
+      version: 1,
+      exportedAt: "x",
+      items: [
+        { id: "0", name: "Current", active: true },
+        { id: "ai", name: "AI", active: true },
+      ],
+      rules: { 0: "{}", ai: '{"proxy":[]}' },
+    };
+    await Promise.all([
+      importRules(payload, "overwrite"),
+      saveConfig('{"cors":["a.com"]}', "0"),
+    ]);
+    expect(localArea._data.config_for_shown).toEqual({
+      0: '{"cors":["a.com"]}',
+      ai: '{"proxy":[]}',
     });
   });
 });

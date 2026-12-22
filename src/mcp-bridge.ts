@@ -3,9 +3,10 @@ import {
   exportRules,
   getChecked,
   getOptions,
-  importRules,
   setChecked,
   setOptions,
+  withStorageLock,
+  writeImportedRules,
   type RuleExport,
 } from "./chrome-storage";
 import { DEFAULT_DATA } from "./constants";
@@ -197,7 +198,7 @@ async function upsertRuleGroup(params: unknown) {
   } else {
     snapshot.items.push(item);
   }
-  await importRules(snapshot, "overwrite");
+  await writeImportedRules(snapshot, "overwrite");
   return { group: config ? { ...item, config } : item };
 }
 
@@ -258,7 +259,7 @@ async function deleteRuleGroup(params: unknown) {
   if (index < 0) throw new Error(`规则分组不存在: ${params.group_id}`);
   const [removed] = snapshot.items.splice(index, 1);
   delete snapshot.rules[params.group_id];
-  await importRules(snapshot, "overwrite");
+  await writeImportedRules(snapshot, "overwrite");
   return { deleted: removed };
 }
 
@@ -420,7 +421,10 @@ function serializeMutation(
   operationName: string,
   operation: () => Promise<unknown>
 ): Promise<unknown> {
-  const run = () => runProtectedMutation(operationName, operation);
+  // 整个读-改-写-校验期间持锁，面板此时的保存排在后面，不会丢掉别的分组的改动。
+  // 面板正在编辑的就是 AI 改的那个分组时，面板随后的保存仍会以它的内容为准
+  const run = () =>
+    withStorageLock(() => runProtectedMutation(operationName, operation));
   const result = mutationQueue.then(run, run);
   mutationQueue = result.then(
     () => undefined,

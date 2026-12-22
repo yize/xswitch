@@ -57,6 +57,22 @@ describe("isValidRuleExport", () => {
     ).toBe(true);
   });
 
+  it("rejects files that would corrupt the stored groups", () => {
+    const file = (items: unknown[], rules: Record<string, unknown> = {}) => ({
+      type: "xswitch-rules",
+      version: 1,
+      exportedAt: "x",
+      items,
+      rules,
+    });
+    const group = (id: string) => ({ id, name: id, active: true });
+    expect(isValidRuleExport(file([group("0"), group("1")], { 1: "{}" }))).toBe(true);
+    expect(isValidRuleExport(file([group("1"), group("1")]))).toBe(false);
+    expect(isValidRuleExport(file([group("1")], { 1: { proxy: [] } }))).toBe(false);
+    expect(isValidRuleExport(file([group("__proto__ ")]))).toBe(false);
+    expect(isValidRuleExport(file([group("")]))).toBe(false);
+  });
+
   it("rejects wrong type / missing fields", () => {
     expect(isValidRuleExport(null)).toBe(false);
     expect(isValidRuleExport({ type: "other", items: [], rules: {} })).toBe(

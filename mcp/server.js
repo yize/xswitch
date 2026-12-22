@@ -7,7 +7,11 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { getSocketPath, SOCKET_DIRECTORY } from "./ipc.js";
-import { encodeJsonLine, JsonLineDecoder } from "./protocol.js";
+import {
+  encodeJsonLine,
+  JsonLineDecoder,
+  MAX_TO_EXTENSION_BYTES,
+} from "./protocol.js";
 import packageJson from "./package.json" with { type: "json" };
 
 /** @typedef {import("@modelcontextprotocol/sdk/types.js").CallToolResult} CallToolResult */
@@ -28,9 +32,25 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const CONNECTION_TIMEOUT_MS = 5_000;
 const socketPath = getSocketPath();
 
+/** 另一个 AI 会话的 MCP 服务正占用着通道 */
+class BridgeBusyError extends Error {
+  constructor() {
+    super(
+      "Another XSwitch MCP server is already running (another AI session is connected). XSwitch supports one MCP session at a time: close that session or stop its xswitch MCP server, then call this tool again."
+    );
+  }
+}
+
 class ExtensionBridge {
   /** @type {net.Server | null} */
   server = null;
+  /** @type {number | null} 自己创建的 socket 文件的 inode，用来判断它是否还是自己的 */
+  socketInode = null;
+  /** @type {Promise<void> | null} */
+  listening = null;
+  closed = false;
+  /** @type {Set<net.Socket>} 所有已接入的连接，包括还没握手的 */
+  sockets = new Set();
   /** @type {net.Socket | null} */
   socket = null;
   /** @type {string | null} */
@@ -40,25 +60,75 @@ class ExtensionBridge {
   /** @type {Set<ConnectionWaiter>} */
   connectionWaiters = new Set();
 
-  async listen() {
+  /**
+   * 占用本机通道。已占用时直接返回；失败后可再次调用重试。
+   * @returns {Promise<void>}
+   */
+  listen() {
+    if (this.#ownsSocket()) return Promise.resolve();
+    if (!this.listening) {
+      this.listening = this.#listen().finally(() => {
+        this.listening = null;
+      });
+    }
+    return this.listening;
+  }
+
+  /** 几个会话同时启动时，socket 文件可能被后来者当成残留清理掉并换成它自己的 */
+  #ownsSocket() {
+    if (!this.server?.listening) return false;
+    if (process.platform === "win32") return true;
+    const stat = fs.statSync(socketPath, { throwIfNoEntry: false });
+    return stat !== undefined && stat.ino === this.socketInode;
+  }
+
+  async #closeServer() {
+    const server = this.server;
+    this.server = null;
+    this.socketInode = null;
+    for (const socket of this.sockets) socket.destroy();
+    if (server) await new Promise((resolve) => server.close(resolve));
+  }
+
+  async #listen() {
     if (process.platform !== "win32") {
       fs.mkdirSync(SOCKET_DIRECTORY, { recursive: true, mode: 0o700 });
       fs.chmodSync(SOCKET_DIRECTORY, 0o700);
       await this.#removeStaleSocket();
     }
+    // 走到这里说明没有别的会话在用；自己之前那个已经失效的监听要先关掉
+    await this.#closeServer();
 
     const server = net.createServer((socket) => this.#accept(socket));
-    this.server = server;
     await /** @type {Promise<void>} */ (
       new Promise((resolve, reject) => {
-        server.once("error", reject);
+        server.once("error", (/** @type {NodeJS.ErrnoException} */ error) => {
+          // 两个会话同时启动时，探测都显示空闲，晚一步的会在这里才发现被占用
+          // （macOS 上两边同时创建文件时报的是 EEXIST）
+          const busy = error.code === "EADDRINUSE" || error.code === "EEXIST";
+          reject(busy ? new BridgeBusyError() : error);
+        });
         server.listen(socketPath, () => {
-          server.off("error", reject);
+          server.removeAllListeners("error");
           resolve();
         });
       })
     );
-    if (process.platform !== "win32") fs.chmodSync(socketPath, 0o600);
+    this.server = server;
+    if (process.platform !== "win32") {
+      const stat = fs.statSync(socketPath, { throwIfNoEntry: false });
+      if (!stat) throw new BridgeBusyError();
+      this.socketInode = stat.ino;
+      try {
+        fs.chmodSync(socketPath, 0o600);
+      } catch (error) {
+        // 刚建好就被同时启动的会话清理掉了
+        if (this.#ownsSocket()) throw error;
+        throw new BridgeBusyError();
+      }
+    }
+    // 占用期间服务已被要求退出
+    if (this.closed) await this.close();
   }
 
   async #removeStaleSocket() {
@@ -80,27 +150,30 @@ class ExtensionBridge {
       });
     });
     if (active) {
-      throw new Error(
-        "Another XSwitch MCP server is already running (another AI session is connected). XSwitch supports one MCP session at a time: close that session or stop its xswitch MCP server, then reconnect."
-      );
+      throw new BridgeBusyError();
     }
-    fs.unlinkSync(socketPath);
+    // 可能已被同时启动的另一个会话清理掉
+    fs.rmSync(socketPath, { force: true });
   }
 
   /** @param {net.Socket} socket */
   #accept(socket) {
-    if (this.socket && !this.socket.destroyed) this.socket.destroy();
-    this.socket = socket;
+    this.sockets.add(socket);
     const decoder = new JsonLineDecoder();
     socket.on("data", (chunk) => {
       try {
-        for (const message of decoder.push(chunk)) this.#handleMessage(message);
+        for (const message of decoder.push(chunk)) {
+          this.#handleMessage(socket, message);
+        }
       } catch (error) {
         process.stderr.write(`[xswitch-mcp] Invalid bridge message: ${error}\n`);
         socket.destroy();
       }
     });
+    // 对端异常断开时会先触发 error，没有监听会让整个进程退出
+    socket.on("error", () => undefined);
     socket.on("close", () => {
+      this.sockets.delete(socket);
       if (this.socket === socket) {
         this.socket = null;
         this.extensionVersion = null;
@@ -109,13 +182,27 @@ class ExtensionBridge {
     });
   }
 
-  /** @param {any} message 扩展发来的 JSON 消息，结构由扩展决定 */
-  #handleMessage(message) {
+  /**
+   * @param {net.Socket} socket
+   * @param {any} message 扩展发来的 JSON 消息，结构由扩展决定
+   */
+  #handleMessage(socket, message) {
     if (message?.type === "hello") {
+      // 握手之后才算扩展连接：别的会话启动时会连一下来探测通道是否被占用，
+      // 不能让这种连接顶掉正在工作的扩展
+      if (this.socket !== socket) {
+        const previous = this.socket;
+        this.socket = socket;
+        if (previous) {
+          this.#rejectPending(new Error("XSwitch extension reconnected"));
+          previous.destroy();
+        }
+      }
       this.extensionVersion = message.extension_version || "unknown";
       this.#resolveConnectionWaiters();
       return;
     }
+    if (this.socket !== socket) return;
     if (message?.type !== "response" || typeof message.id !== "string") return;
     const request = this.pending.get(message.id);
     if (!request) return;
@@ -178,33 +265,35 @@ class ExtensionBridge {
    * @returns {Promise<unknown>}
    */
   async call(method, params = {}) {
+    // 启动时通道被别的会话占着的话，等那个会话退出后这里就能接上
+    await this.listen();
     const socket = await this.#waitForConnection();
     if (socket.destroyed) throw new Error("XSwitch extension disconnected");
     const id = randomUUID();
+    const line = encodeJsonLine({ type: "request", id, method, params });
+    // native host 转给扩展时受 Chrome 的 1 MB 限制，超了直接说清楚，而不是等到超时
+    if (Buffer.byteLength(line, "utf8") > MAX_TO_EXTENSION_BYTES) {
+      throw new Error(
+        `The ${method} request is larger than 1 MB, the most Chrome lets the native host send to the extension. Split it into smaller rule groups or shorten inline data: URLs.`
+      );
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`XSwitch extension timed out while handling ${method}`));
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, { resolve, reject, timer });
-      socket.write(encodeJsonLine({ type: "request", id, method, params }));
+      socket.write(line);
     });
   }
 
   async close() {
+    this.closed = true;
     this.#rejectPending(new Error("XSwitch MCP server stopped"));
     this.#rejectConnectionWaiters(new Error("XSwitch MCP server stopped"));
-    this.socket?.destroy();
-    // 只清理自己创建的 socket。启动失败（例如另一个会话的服务已在监听）时
-    // 这里不能删文件，否则会把正在工作的那个服务的 socket 一并删掉。
-    const ownsSocket = Boolean(this.server?.listening);
-    const server = this.server;
-    if (server) {
-      await new Promise((resolve) => server.close(resolve));
-    }
-    if (ownsSocket && process.platform !== "win32" && fs.existsSync(socketPath)) {
-      fs.unlinkSync(socketPath);
-    }
+    // 关闭监听时会一并清理它自己的 socket 文件；通道被另一个会话占用时
+    // server 为空，不会碰到那个会话的文件
+    await this.#closeServer();
   }
 }
 
@@ -295,7 +384,7 @@ mcp.registerTool(
         .array(z.string())
         .optional()
         .describe(
-          "Plain domains (optionally with port/path prefix, e.g. 127.0.0.1:3000) whose responses get permissive CORS headers. Regex is not supported here. Does not work for requests sent with credentials."
+          "Domains (optionally with port/path prefix, e.g. 127.0.0.1:3000) or full URL prefixes whose responses get permissive CORS headers. An entry containing any of \\ [ ] ( ) * $ ^ is treated as an RE2 regex. Does not work for requests sent with credentials."
         ),
       dev: z
         .array(
@@ -465,7 +554,14 @@ process.on("SIGTERM", () => void shutdown().finally(() => process.exit(0)));
 process.stdin.on("end", () => void shutdown().finally(() => process.exit(0)));
 
 try {
-  await bridge.listen();
+  try {
+    await bridge.listen();
+  } catch (error) {
+    if (!(error instanceof BridgeBusyError)) throw error;
+    // 不退出：客户端一般不会重连启动失败的 MCP 服务，退出就等于这个会话一直用不了。
+    // 先正常提供工具，调用时再重试；仍被占用就把原因返回给 AI。
+    process.stderr.write(`[xswitch-mcp] ${error.message}\n`);
+  }
   await mcp.connect(new StdioServerTransport());
 } catch (error) {
   process.stderr.write(

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { message } from "ant-design-vue";
 import {
   ApiOutlined,
@@ -31,7 +31,7 @@ const setupPrompt = computed(() => `请帮我在这台电脑上完整安装并�
 1. 检查当前操作系统、浏览器以及 Node.js 20+ 和 npm 环境。
 2. 优先执行：npx --yes xswitch-mcp@latest install --extension-id ${extensionId}
 3. 如果 npm 包尚未发布或不可用，请将官方仓库 clone 到临时目录，安装依赖后运行 npm run mcp:install-host -- --extension-id ${extensionId}。安装器会把运行时复制到 ~/.xswitch，完成后删除临时目录。
-4. 根据安装器输出的稳定 server.js 路径，把名为 xswitch 的 stdio MCP 添加到你当前所在的 AI 客户端。Codex 优先使用 codex mcp add xswitch -- <node路径> <server.js路径>；其他客户端请修改其对应 MCP 配置。若已存在 xswitch 配置，请安全更新，不要影响其他 MCP。
+4. 按安装器输出的 MCP 配置（启动命令是 ~/.xswitch/mcp-server，不带参数），把名为 xswitch 的 stdio MCP 添加到你当前所在的 AI 客户端。Codex 优先使用 codex mcp add xswitch -- ~/.xswitch/mcp-server 的完整路径；其他客户端请修改其对应 MCP 配置。若已存在 xswitch 配置，请安全更新，不要影响其他 MCP。
 5. 验证 Native Host 的 allowed_origins 与上述扩展 ID 一致，并确认 MCP 暴露 get_xswitch_state、upsert_xswitch_rule_group、map_xswitch_dev_server、delete_xswitch_rule_group、set_xswitch_enabled、set_xswitch_options、list_xswitch_backups、restore_xswitch_backup 这 8 个工具。如果缺少 map_xswitch_dev_server，说明本机桥接是旧版，请重新执行第 2 步升级。
 6. 本次只完成安装与验证，不要修改任何 XSwitch 规则。
 
@@ -41,37 +41,46 @@ const examplePrompt =
 
 const { themeConfig, initTheme } = useTheme();
 
-onMounted(async () => {
-  await initTheme();
+async function loadOptions() {
   const opts = await getOptions();
   clearCacheEnabled.value = opts.clearCacheEnabled !== Enabled.NO;
   corsEnabled.value = opts.corsEnabled !== Enabled.NO;
   mcpEnabled.value = opts.mcpEnabled !== Enabled.NO;
+}
+
+// AI 或另一个设置页改了选项时同步显示，不然开关显示的是旧状态
+function handleStorageChanged(changes: Record<string, unknown>) {
+  if (["clearCacheEnabled", "corsEnabled", "mcpEnabled"].some((key) => key in changes)) {
+    void loadOptions();
+  }
+}
+
+onMounted(async () => {
+  await initTheme();
+  await loadOptions();
+  chrome.storage.onChanged.addListener(handleStorageChanged);
 });
 
-function persist() {
-  return setOptions({
-    clearCacheEnabled: clearCacheEnabled.value,
-    corsEnabled: corsEnabled.value,
-    mcpEnabled: mcpEnabled.value,
-  });
-}
+onBeforeUnmount(() => {
+  chrome.storage.onChanged.removeListener(handleStorageChanged);
+});
 
 function handleClearCacheChange(checked: boolean) {
   clearCacheEnabled.value = checked;
-  void persist();
+  // 只写改动的这一项：其余选项可能已被 AI 或另一个设置页改过
+  void setOptions({ clearCacheEnabled: checked });
 }
 
 function handleCorsChange(checked: boolean) {
   corsEnabled.value = checked;
-  void persist();
+  void setOptions({ corsEnabled: checked });
 }
 
 async function handleMcpChange(checked: boolean) {
   mcpUpdating.value = true;
   try {
     mcpEnabled.value = checked;
-    await persist();
+    await setOptions({ mcpEnabled: checked });
     message.success(checked ? "已允许本机 AI 连接" : "已断开本机 AI 连接");
   } finally {
     mcpUpdating.value = false;
@@ -278,7 +287,7 @@ function openMcpDocs() {
                 </div>
                 <div class="mt-4 flex flex-col gap-4">
                   <div
-                    v-for="item in ['安装本机桥接', '注册当前扩展', '配置当前 AI 客户端', '验证 7 个 MCP 工具']"
+                    v-for="item in ['安装本机桥接', '注册当前扩展', '配置当前 AI 客户端', '验证 8 个 MCP 工具']"
                     :key="item"
                     class="flex items-center gap-3 text-[13px] text-black/70 dark:text-white/70"
                   >

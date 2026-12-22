@@ -91,4 +91,32 @@ describe("XSwitch native host reconnect", () => {
     },
     10_000
   );
+
+  it("exits on an unreadable message instead of hanging on its open socket", async () => {
+    const tempDirectory = fs.mkdtempSync(
+      path.join(os.tmpdir(), "xswitch-native-host-test-")
+    );
+    cleanup.push(() => fs.rmSync(tempDirectory, { recursive: true, force: true }));
+    const socketPath = path.join(tempDirectory, "bridge.sock");
+    const server = await listenForHello(socketPath);
+    cleanup.push(() => server.close());
+
+    const child = spawn(process.execPath, [path.resolve("mcp/native-host.js")], {
+      env: { ...process.env, XSWITCH_MCP_SOCKET: socketPath },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    cleanup.push(() => {
+      child.kill("SIGKILL");
+    });
+    child.stdin.write(
+      encodeNativeMessage({ type: "hello", extension_version: "test" })
+    );
+    await server.message;
+
+    const oversized = Buffer.alloc(4);
+    oversized.writeUInt32LE(65 * 1024 * 1024, 0);
+    child.stdin.write(oversized);
+    await waitForExit(child);
+    expect(child.exitCode).toBe(1);
+  }, 5_000);
 });

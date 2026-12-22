@@ -112,6 +112,24 @@ const csmInstance = new ChromeStorageManager({
   useChromeStorageSyncFn: USE_CHROME_STORAGE_SYNC_FN, // we can also make this option configurable
 });
 
+const STORAGE_LOCK = "xswitch-rules";
+let localQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * 串行执行对规则的"先读后写"。面板和后台（AI 通过 MCP 写入）在不同页面里，
+ * 各自读出整份规则、改一处再整份写回；不加锁的话，一方的写入会把另一方
+ * 刚写的内容盖掉。Web Locks 在同一扩展的所有页面间共享。
+ * 锁不可重入：持锁期间只能调用不加锁的版本（如 writeImportedRules）。
+ */
+export function withStorageLock<T>(task: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (locks) return locks.request(STORAGE_LOCK, task);
+  // 没有 Web Locks 的环境（单元测试）退化为本页面内排队
+  const run = localQueue.then(task, task);
+  localQueue = run.catch(() => undefined);
+  return run;
+}
+
 function defaultConfigItems(): ConfigItem[] {
   return [{ id: "0", name: "Current", active: true }];
 }
@@ -131,38 +149,56 @@ async function checkAndSyncHistorialSyncStorageDataToLocal(): Promise<void> {
   if (flag.migarated) return;
 
   const hisData = await new Promise<{
-    [JSONC_CONFIG]: JsoncByGroup;
-    [JSON_CONFIG]: JsonByGroup;
+    [JSONC_CONFIG]: MaybeLegacy<JsoncByGroup> | null;
+    [JSON_CONFIG]: MaybeLegacy<JsonByGroup>;
     [TAB_LIST]: ConfigItem[];
     [ACTIVE_KEYS]: string[];
-  }>((resolve) => {
+  }>((resolve, reject) => {
     chrome.storage.sync.get(
       {
-        [JSONC_CONFIG]: { 0: "" },
+        [JSONC_CONFIG]: null,
         [JSON_CONFIG]: {},
         [TAB_LIST]: defaultConfigItems(),
         [ACTIVE_KEYS]: ["0"],
       },
-      (data) => resolve(data as any)
+      (data) => {
+        // 读取失败时不能当成"没有历史数据"，留到下次启动再迁移
+        if (chrome.runtime.lastError) reject(chrome.runtime.lastError);
+        else resolve(data as any);
+      }
     );
   });
+  const migrated = {
+    [SYNC_STORAGE_DATA_HAS_BEEN_MIGARATED_TO_LOCAL]: { migarated: true },
+  };
+  const hisJsonc = hisData[JSONC_CONFIG];
+  if (hisJsonc === null) {
+    // 没有历史数据（全新安装）：只记下标记，不写缺省值，
+    // 否则会覆盖用户或 AI 在安装后头一两秒里写入的配置
+    await csmInstance.set(migrated);
+    return;
+  }
+  // 更早的版本把整份配置存成一个字符串，归到默认分组
+  const jsoncByGroup =
+    typeof hisJsonc === "string" ? { 0: hisJsonc } : hisJsonc;
+  const jsonByGroup = asGroupMap(hisData[JSON_CONFIG]);
   const stash: { [JSONC_CONFIG]: JsoncByGroup; [JSON_CONFIG]: JsonByGroup } = {
     [JSONC_CONFIG]: {},
     [JSON_CONFIG]: {},
   };
   hisData[TAB_LIST].forEach((tab) => {
-    stash[JSONC_CONFIG][tab.id] = hisData[JSONC_CONFIG][tab.id];
-    stash[JSON_CONFIG][tab.id] = hisData[JSON_CONFIG][tab.id];
+    stash[JSONC_CONFIG][tab.id] = jsoncByGroup[tab.id];
+    stash[JSON_CONFIG][tab.id] = jsonByGroup[tab.id];
   });
 
   await csmInstance.set({
-    [SYNC_STORAGE_DATA_HAS_BEEN_MIGARATED_TO_LOCAL]: { migarated: true },
+    ...migrated,
     ...hisData,
     ...stash,
   });
 }
 
-checkAndSyncHistorialSyncStorageDataToLocal().catch((error) => {
+withStorageLock(checkAndSyncHistorialSyncStorageDataToLocal).catch((error) => {
   console.error("[XSwitch] 迁移 storage.sync 历史数据失败", error);
 });
 
@@ -193,6 +229,20 @@ export async function getConfigItems(): Promise<ConfigItem[]> {
   return result[TAB_LIST];
 }
 
+/**
+ * 在存储中的最新分组列表上做修改。面板显示的列表可能已经过期（AI 刚新建了分组），
+ * 拿它整体写回会把别人刚加的分组删掉，所以每次都基于最新列表按 id 修改。
+ */
+export function updateConfigItems(
+  update: (items: ConfigItem[]) => ConfigItem[]
+): Promise<ConfigItem[]> {
+  return withStorageLock(async () => {
+    const next = update(await getConfigItems());
+    await setConfigItems(next);
+    return next;
+  });
+}
+
 export function setConfigItems(items: ConfigItem[]): Promise<object> {
   return csmInstance.set({
     [TAB_LIST]: items.slice(),
@@ -209,7 +259,14 @@ export function setEditingConfigKey(key: string): Promise<object> {
   return csmInstance.set({ [EDITING_CONFIG_KEY]: key });
 }
 
-export async function saveConfig(
+export function saveConfig(
+  jsonc: string,
+  editingConfigKey: string
+): Promise<object> {
+  return withStorageLock(() => writeConfig(jsonc, editingConfigKey));
+}
+
+async function writeConfig(
   jsonc: string,
   editingConfigKey: string
 ): Promise<object> {
@@ -260,12 +317,18 @@ export async function getOptions(): Promise<OptionsStorage> {
   };
 }
 
-export function setOptions(options: OptionsInput): Promise<OptionsStorage> {
-  return csmInstance.set({
-    [CLEAR_CACHE_ENABLED]: options.clearCacheEnabled ? Enabled.YES : Enabled.NO,
-    [CORS_ENABLED_STORAGE_KEY]: options.corsEnabled ? Enabled.YES : Enabled.NO,
-    [MCP_ENABLED_STORAGE_KEY]: options.mcpEnabled ? Enabled.YES : Enabled.NO,
-  });
+/** 只写入传了的选项，没传的保持存储中的现值 */
+export function setOptions(
+  options: OptionsInput
+): Promise<Partial<OptionsStorage>> {
+  const next: Partial<OptionsStorage> = {};
+  const assign = (key: keyof OptionsStorage, value: boolean | undefined) => {
+    if (value !== undefined) next[key] = value ? Enabled.YES : Enabled.NO;
+  };
+  assign(CLEAR_CACHE_ENABLED, options.clearCacheEnabled);
+  assign(CORS_ENABLED_STORAGE_KEY, options.corsEnabled);
+  assign(MCP_ENABLED_STORAGE_KEY, options.mcpEnabled);
+  return csmInstance.set(next);
 }
 
 export function openLink(url: string, isInner: boolean = false): void {
@@ -298,6 +361,7 @@ export interface RuleExport {
 }
 
 const RULE_EXPORT_TYPE = "xswitch-rules";
+const GROUP_ID_REG = /^[A-Za-z0-9_-]{1,64}$/;
 const RULE_EXPORT_VERSION = 1;
 
 /**
@@ -318,17 +382,29 @@ function safeParseJsonc(jsonc: string): object | string {
  * 校验传入对象是否为合法的 XSwitch 规则导出文件。
  */
 export function isValidRuleExport(data: any): data is RuleExport {
-  return (
-    !!data &&
-    data.type === RULE_EXPORT_TYPE &&
-    Array.isArray(data.items) &&
-    data.items.every(
-      (it: any) =>
-        it && typeof it.id === "string" && typeof it.name === "string"
-    ) &&
-    typeof data.rules === "object" &&
-    data.rules !== null
-  );
+  if (
+    !data ||
+    data.type !== RULE_EXPORT_TYPE ||
+    !Array.isArray(data.items) ||
+    typeof data.rules !== "object" ||
+    data.rules === null ||
+    Array.isArray(data.rules)
+  ) {
+    return false;
+  }
+  const ids = new Set<string>();
+  return data.items.every((it: any) => {
+    // id 会用作存储里的键，还要在分组之间唯一；规则内容必须是文本，否则编辑器打不开
+    const ok =
+      it &&
+      typeof it.id === "string" &&
+      GROUP_ID_REG.test(it.id) &&
+      !ids.has(it.id) &&
+      typeof it.name === "string" &&
+      ["string", "undefined"].includes(typeof data.rules[it.id]);
+    ids.add(it?.id);
+    return ok;
+  });
 }
 
 /**
@@ -358,13 +434,21 @@ export async function exportRules(): Promise<RuleExport> {
   };
 }
 
+/** 导入规则（自动加锁）；参数见 writeImportedRules */
+export function importRules(
+  payload: RuleExport,
+  mode: "merge" | "overwrite"
+): Promise<void> {
+  return withStorageLock(() => writeImportedRules(payload, mode));
+}
+
 /**
- * 导入规则。
+ * 导入规则，调用方须已持有 withStorageLock。
  * - overwrite：用导入内容替换全部分组（并保证存在默认分组 "0"）。
  * - merge：把导入分组以全新 id 追加到现有分组之后（默认不激活，避免意外改变生效规则）。
  * JSON_CONFIG 均由 JSONC 重新解析生成，保证与编辑器文本一致。
  */
-export async function importRules(
+export async function writeImportedRules(
   payload: RuleExport,
   mode: "merge" | "overwrite"
 ): Promise<void> {
@@ -425,7 +509,11 @@ export async function importRules(
 }
 
 /** 清掉已删除分组残留的规则文本和解析结果 */
-export async function removeUnusedItems(): Promise<void> {
+export function removeUnusedItems(): Promise<void> {
+  return withStorageLock(writeWithoutUnusedItems);
+}
+
+async function writeWithoutUnusedItems(): Promise<void> {
   const result = await csmInstance.get<{
     [JSONC_CONFIG]: MaybeLegacy<JsoncByGroup>;
     [JSON_CONFIG]: MaybeLegacy<JsonByGroup>;

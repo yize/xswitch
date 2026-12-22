@@ -10,6 +10,7 @@ const RULE_KIND_LABEL: Record<SkippedRule["kind"], string> = {
   dev: "dev 映射",
   headers: "请求头规则",
   pages: "pages",
+  config: "规则文本",
 };
 
 export function describeRuleProblems(
@@ -24,7 +25,7 @@ export function describeRuleProblems(
     const group = items.find((item) => item.id === problem.group);
     const where = group ? `「${group.name}」` : "";
     const label = RULE_KIND_LABEL[problem.kind] || problem.kind;
-    const position = problem.kind === "pages" ? "" : `第 ${problem.index + 1} 条`;
+    const position = problem.kind === "pages" || problem.kind === "config" ? "" : `第 ${problem.index + 1} 条`;
     const pattern = problem.pattern ? `（${problem.pattern}）` : "";
     return `${where}${position}${label}${pattern}：${problem.reason}`;
   });

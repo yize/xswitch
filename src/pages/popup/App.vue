@@ -35,7 +35,7 @@ import {
   openLink,
   getEditingConfigKey,
   setEditingConfigKey,
-  setConfigItems,
+  updateConfigItems,
   getConfigItems,
   removeUnusedItems,
   exportRules,
@@ -85,7 +85,9 @@ const fileInputRef = ref<HTMLInputElement | null>(null);
 let pendingImportMode: "merge" | "overwrite" = "merge";
 
 let editor: monaco.editor.IStandaloneCodeEditor | null = null;
+// 编辑器里当前内容所属的分组；切换分组时等新内容读到之后才变
 let editingKey = "0";
+let openRequest = 0;
 let completionProvider: monaco.IDisposable | null = null;
 
 function preventSave(e: KeyboardEvent) {
@@ -123,6 +125,108 @@ function scheduleRuleStatusRefresh() {
   ruleStatusTimer = setTimeout(refreshRuleStatus, 400);
 }
 
+// 面板开着时，AI（MCP）或另一个标签页也可能改规则。不同步的话，
+// 面板会拿自己的旧列表、旧内容写回去，把对方的改动覆盖掉。
+// 等存储安静下来再对比，避免把自己正在输入的内容回退。
+const SYNC_DELAY = 300;
+let syncTimer: ReturnType<typeof setTimeout> | undefined;
+let pendingWrites = 0;
+let writeCount = 0;
+// 编辑器里有没保存成功的内容（如存储空间满了），此时不能拿存储里的旧内容覆盖它
+let editorUnsaved = false;
+// 正在把外部改动放进编辑器：内容本来就来自存储，不需要再写回去
+let applyingExternal = false;
+
+async function trackWrite(write: Promise<unknown>): Promise<boolean> {
+  pendingWrites += 1;
+  writeCount += 1;
+  try {
+    await write;
+    return true;
+  } catch {
+    message.error({ content: "保存失败，改动没有写入", key: "save-failed" });
+    return false;
+  } finally {
+    pendingWrites -= 1;
+  }
+}
+
+/**
+ * 修改分组列表：先在界面上生效，再基于存储里的最新列表按 id 修改并写回。
+ * 不能把界面上的列表整体写回去，它可能还没包含 AI 刚建的分组。
+ */
+function changeItems(update: (list: ConfigItem[]) => ConfigItem[]) {
+  items.value = update(items.value);
+  const write = updateConfigItems(update);
+  void trackWrite(write);
+  write
+    .then((list) => {
+      items.value = Array.from(list);
+    })
+    .catch(() => undefined);
+}
+
+async function persistEditor() {
+  if (!editor || applyingExternal) return;
+  const saved = await trackWrite(saveConfig(editor.getValue(), editingKey));
+  editorUnsaved = !saved;
+}
+
+/** 编辑器会统一换行符，比较内容时忽略这个差别 */
+function isSameText(a: string, b: string): boolean {
+  return a.replace(/\r\n?/g, "\n") === b.replace(/\r\n?/g, "\n");
+}
+
+function scheduleSync() {
+  if (syncTimer) clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => void syncFromStorage(), SYNC_DELAY);
+}
+
+async function syncFromStorage() {
+  const key = editingKey;
+  const writesBefore = writeCount;
+  const [list, config, enabled] = await Promise.all([
+    getConfigItems(),
+    getConfig(key),
+    getChecked(),
+  ]);
+  // 读取期间本地又有改动，读到的内容可能已过期，稍后重来
+  if (pendingWrites > 0 || writesBefore !== writeCount || key !== editingKey) {
+    scheduleSync();
+    return;
+  }
+  checked.value = enabled !== Enabled.NO;
+  if (JSON.stringify(list) !== JSON.stringify(items.value)) {
+    items.value = Array.from(list);
+  }
+  if (!list.some((item) => item.id === key)) {
+    // 正在编辑的分组被删了：换到默认分组，否则后续输入会写进不存在的分组
+    await openGroup("0");
+    return;
+  }
+  const text = config[JSONC_CONFIG];
+  if (
+    editor &&
+    !editorUnsaved &&
+    text !== undefined &&
+    !isSameText(text, editor.getValue())
+  ) {
+    const view = editor.saveViewState();
+    applyingExternal = true;
+    try {
+      editor.setValue(text);
+    } finally {
+      applyingExternal = false;
+    }
+    editor.restoreViewState(view);
+  }
+}
+
+function handleStorageChanged() {
+  scheduleRuleStatusRefresh();
+  scheduleSync();
+}
+
 function handleFormat() {
   editor?.getAction(FORMAT_DOCUMENT_CMD)?.run();
 }
@@ -143,27 +247,34 @@ function commitRename() {
   const name = renameValue.value.trim();
   const current = items.value.find((item) => item.id === id);
   if (!name || !current || current.name === name) return;
-  const newItems = items.value.map((item) =>
-    item.id === id ? { ...item, name } : item
+  changeItems((list) =>
+    list.map((item) => (item.id === id ? { ...item, name } : item))
   );
-  items.value = newItems;
-  setConfigItems(newItems);
 }
 
-function setEditorValue(value: string) {
-  if (editor) editor.setValue(value);
-}
-
-async function setEditingKeyHandler(id: string) {
-  editingKey = id;
+/**
+ * 在编辑器里打开一个分组。读到内容之后才切换 editingKey：
+ * 编辑器每次变化都会按 editingKey 保存，提前切换会把旧内容写进新分组。
+ */
+async function openGroup(id: string) {
+  const request = ++openRequest;
+  editKeyForUI.value = id;
   const config = await getConfig(id);
-  setEditorValue(config[JSONC_CONFIG] || DEFAULT_DUP_DATA);
+  // 等待期间又点了别的分组，以最后一次为准
+  if (request !== openRequest) return;
+  editingKey = id;
+  editor?.setValue(config[JSONC_CONFIG] || DEFAULT_DUP_DATA);
   setEditingConfigKey(id);
 }
 
-async function handleSetEditingKey(id: string) {
-  editKeyForUI.value = id;
-  await setEditingKeyHandler(id);
+function handleSetEditingKey(id: string) {
+  if (id === editingKey) {
+    // 已经打开着，只需取消还没完成的切换；重新读取可能拿到保存前的旧内容
+    openRequest += 1;
+    editKeyForUI.value = id;
+    return;
+  }
+  void openGroup(id);
 }
 
 function handleToggle(value: boolean) {
@@ -214,11 +325,7 @@ async function reloadFromStorage(preferKey?: string) {
     preferKey && items.value.some((it) => it.id === preferKey)
       ? preferKey
       : items.value[0]?.id || "0";
-  editingKey = key;
-  editKeyForUI.value = key;
-  setEditingConfigKey(key);
-  const config = await getConfig(key);
-  setEditorValue(config[JSONC_CONFIG] || DEFAULT_DUP_DATA);
+  await openGroup(key);
 }
 
 // 点击「导入」菜单：记录模式，覆盖模式先二次确认再打开文件选择框
@@ -327,44 +434,36 @@ function handleDrop(ev: DragEvent, id: string) {
 }
 
 function swapItem(srcItemId: string, destItemId: string) {
-  const list = items.value;
-  let srcIdx: number | undefined;
-  let destIdx: number | undefined;
-  list.forEach((item, idx) => {
-    if (item.id === srcItemId) srcIdx = idx;
-    if (item.id === destItemId) destIdx = idx;
+  if (!srcItemId || srcItemId === destItemId) return;
+  changeItems((list) => {
+    const srcIdx = list.findIndex((item) => item.id === srcItemId);
+    const destIdx = list.findIndex((item) => item.id === destItemId);
+    if (srcIdx < 0 || destIdx < 0) return list;
+    const next = [...list];
+    [next[srcIdx], next[destIdx]] = [next[destIdx], next[srcIdx]];
+    return next;
   });
-  if (srcIdx === undefined || destIdx === undefined) {
-    return;
-  }
-  const newItems = [...list];
-  const tmp = newItems[srcIdx];
-  newItems[srcIdx] = newItems[destIdx];
-  newItems[destIdx] = tmp;
-  items.value = newItems;
-  setConfigItems(newItems);
 }
 
-function handleSetActive(idx: number) {
-  const newItems = [...items.value];
-  newItems[idx].active = !newItems[idx].active;
-  items.value = newItems;
-  setConfigItems(newItems);
+function handleSetActive(id: string, active: boolean) {
+  changeItems((list) =>
+    list.map((item) => (item.id === id ? { ...item, active } : item))
+  );
 }
 
 async function handleAdd() {
-  if (newItem.value.trim() === "") {
-    message.error("Rule name should not be an empty string!");
+  const name = newItem.value.trim();
+  if (name === "") {
+    message.error("分组名称不能为空");
     return;
   }
-  const id = "" + new Date().getTime();
-  const newItems = [...items.value, { id, name: newItem.value, active: true }];
-  items.value = newItems;
-  setConfigItems(newItems);
-  editingKey = id;
-  editKeyForUI.value = id;
-  setEditingConfigKey(id);
-  await setEditingKeyHandler(id);
+  let id = Date.now();
+  while (items.value.some((item) => item.id === String(id))) id += 1;
+  const group = { id: String(id), name, active: true };
+  changeItems((list) =>
+    list.some((item) => item.id === group.id) ? list : [...list, group]
+  );
+  await openGroup(group.id);
   setTimeout(() => {
     if (tabsRef.value) {
       tabsRef.value.scrollTop = tabsRef.value.scrollHeight;
@@ -373,16 +472,15 @@ async function handleAdd() {
   newItem.value = "";
 }
 
-async function handleRemove(idx: number) {
-  const newItems = [...items.value];
-  newItems.splice(idx, 1);
-  items.value = newItems;
-  if (newItems[idx - 1] && newItems[idx - 1].id) {
-    editingKey = newItems[idx - 1].id;
-    editKeyForUI.value = editingKey;
-    await setEditingKeyHandler(editingKey);
+async function handleRemove(id: string) {
+  const idx = items.value.findIndex((item) => item.id === id);
+  if (idx < 0) return;
+  const newItems = items.value.filter((item) => item.id !== id);
+  changeItems((list) => list.filter((item) => item.id !== id));
+  // 删的是正在编辑的分组才需要换一个打开；拖动排序后它可能排在第一位
+  if (id === editingKey || id === editKeyForUI.value) {
+    await openGroup(newItems[Math.max(idx - 1, 0)]?.id || "0");
   }
-  setConfigItems(newItems);
 }
 
 onMounted(async () => {
@@ -400,11 +498,12 @@ onMounted(async () => {
     isInTab.value = false;
   }
 
-  const editingConfigKey = await getEditingConfigKey();
-  editingKey = editingConfigKey;
-  editKeyForUI.value = editingConfigKey;
-  const config = await getConfig(editingConfigKey);
   items.value = Array.from(await getConfigItems());
+  // 上次编辑的分组可能已被 AI 或另一个标签页删掉，此时回到默认分组
+  const lastKey = await getEditingConfigKey();
+  editingKey = items.value.some((item) => item.id === lastKey) ? lastKey : "0";
+  editKeyForUI.value = editingKey;
+  const config = await getConfig(editingKey);
   await removeUnusedItems();
 
   let monacoReady = true;
@@ -413,13 +512,11 @@ onMounted(async () => {
       ...getEditorConfig(config[JSONC_CONFIG]),
       theme: isDark.value ? "xswitch-dark" : "xswitch-light",
     });
-    saveConfig(editor.getValue(), editingKey);
+    void persistEditor();
 
     completionProvider = registerRuleCompletion();
 
-    editor.onDidChangeModelContent(() => {
-      if (editor) saveConfig(editor.getValue(), editingKey);
-    });
+    editor.onDidChangeModelContent(() => void persistEditor());
 
     editor.onDidScrollChange(() => {
       if (monacoReady && editor) {
@@ -430,14 +527,15 @@ onMounted(async () => {
   }
 
   document.addEventListener(KEY_DOWN, preventSave, false);
-  chrome.storage.onChanged.addListener(scheduleRuleStatusRefresh);
+  chrome.storage.onChanged.addListener(handleStorageChanged);
   refreshRuleStatus();
 });
 
 onBeforeUnmount(() => {
   document.removeEventListener(KEY_DOWN, preventSave, false);
-  chrome.storage.onChanged.removeListener(scheduleRuleStatusRefresh);
+  chrome.storage.onChanged.removeListener(handleStorageChanged);
   if (ruleStatusTimer) clearTimeout(ruleStatusTimer);
+  if (syncTimer) clearTimeout(syncTimer);
   completionProvider?.dispose();
   editor?.dispose();
 });
@@ -457,7 +555,7 @@ onBeforeUnmount(() => {
           class="p-0 w-[220px] whitespace-nowrap overflow-auto z-[2] mb-0 pt-1 pb-[44px] flex-1"
         >
           <li
-            v-for="(item, idx) in items"
+            v-for="item in items"
             :id="item.id"
             :key="item.id"
             :draggable="item.id !== renamingId"
@@ -474,11 +572,12 @@ onBeforeUnmount(() => {
             @dragstart="(e) => handleDragStart(e, item.id)"
             @dragover="(e) => handleDragOver(e, item.id)"
             @drop="(e) => handleDrop(e, item.id)"
+            @dragend="dragoverKey = ''"
           >
             <a-checkbox
               :checked="item.active"
               :disabled="item.id === '0'"
-              @change="handleSetActive(idx)"
+              @change="handleSetActive(item.id, !item.active)"
               @click.stop
             />
             <a-input
@@ -500,8 +599,8 @@ onBeforeUnmount(() => {
             >{{ item.name }}</span>
             <a-popconfirm
               v-if="item.id !== '0'"
-              title="Are you sure to delete?"
-              @confirm="handleRemove(idx)"
+              title="确定删除这个分组？"
+              @confirm="handleRemove(item.id)"
             >
               <delete-outlined
                 class="hidden opacity-0 cursor-pointer group-hover:inline-block group-hover:opacity-50 hover:opacity-100!"

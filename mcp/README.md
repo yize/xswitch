@@ -9,6 +9,10 @@ npx --yes xswitch-mcp install --extension-id <your-extension-id>
 The installer copies a self-contained runtime to `~/.xswitch/runtime` and registers
 the Native Messaging host for Chrome. A source checkout is not required.
 
+It prints the MCP client configuration: the command is the `~/.xswitch/mcp-server`
+launcher, with no arguments. The launchers use the Node.js that ran the installer and
+fall back to `node` from Homebrew or `PATH` if that one is removed later.
+
 If Chrome is launched with a custom `--user-data-dir`, pass the same directory to
 the installer. Chrome looks for per-user Native Messaging manifests inside that
 data directory rather than its default application support directory.
@@ -33,9 +37,10 @@ local dev server, so edits appear on the real origin with hot reload and without
 deploying. Write responses include `rule_status`, which reports whether the
 browser accepted the rules and which ones were skipped and why.
 
-Only one MCP session can be connected at a time. A second server exits on startup
-with an error; close the other AI session (or stop its xswitch MCP server) and
-reconnect.
+Only one MCP session can be connected at a time. A second server still starts, but
+its tool calls return an error while the first session is connected. Close the other
+AI session (or stop its xswitch MCP server) and call the tool again; no reconnect is
+needed.
 
 Every write creates a local snapshot in the XSwitch extension first. Failed writes
 are rolled back automatically, and MCP clients can list or restore the 10 most

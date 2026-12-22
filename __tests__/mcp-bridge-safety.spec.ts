@@ -60,6 +60,8 @@ async function createBridge() {
   vi.doMock("../src/chrome-storage", () => ({
     exportRules,
     importRules,
+    writeImportedRules: importRules,
+    withStorageLock: (task: () => Promise<unknown>) => task(),
     getChecked,
     setChecked,
     getOptions,
