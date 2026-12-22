@@ -40,8 +40,8 @@ const BUSY_RETRY_MS = 200;
 const YIELD_MS = 500;
 /** 敲门后等占用方回应多久；旧版本不会回应 */
 const KNOCK_REPLY_MS = 100;
-/** 占用方是旧版本时隔多久再敲一次门。0.4.0 每被连一下都会断开它的扩展连接，不能频繁敲 */
-const KNOCK_AGAIN_MS = 8_000;
+/** 占用方是旧版本时隔多久再敲一次门。0.4.0 每被连一下都会断开它的扩展连接，不能频繁敲。Windows 的管道看不出占用方换了没有，只能敲得勤一点 */
+const KNOCK_AGAIN_MS = process.platform === "win32" ? 3_000 : 8_000;
 const socketPath = getSocketPath();
 
 /** 另一个 AI 会话的 MCP 服务正占用着通道 */
@@ -168,7 +168,11 @@ class ExtensionBridge {
         }
       }
       const owner = process.platform === "win32" ? "pipe" : socketFileIdentity();
-      if (owner === null) continue;
+      if (owner === null) {
+        // 刚好让出了。稍停一下：正式路径是失效的软链接时也会走到这里，不能空转
+        await sleep(20);
+        continue;
+      }
       if (owner !== silentOwner || Date.now() >= knockAgainAt) {
         const outcome = await this.#knock(deadline);
         if (outcome === "released") continue;
