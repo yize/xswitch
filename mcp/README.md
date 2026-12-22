@@ -37,10 +37,12 @@ local dev server, so edits appear on the real origin with hot reload and without
 deploying. Write responses include `rule_status`, which reports whether the
 browser accepted the rules and which ones were skipped and why.
 
-Only one MCP session can be connected at a time. A second server still starts, but
-its tool calls return an error while the first session is connected. Close the other
-AI session (or stop its xswitch MCP server) and call the tool again; no reconnect is
-needed.
+Several AI sessions can stay open and take turns automatically. A server holds the
+connection only while a tool call is running, hands it over to a waiting session as
+soon as the call ends, and releases it after 5 idle seconds. A call waits up to 15
+seconds for its turn. Version 0.5.0 and older hold the connection until the session
+closes, so close or upgrade those sessions if calls keep reporting that XSwitch is in
+use.
 
 Every write creates a local snapshot in the XSwitch extension first. Failed writes
 are rolled back automatically, and MCP clients can list or restore the 10 most

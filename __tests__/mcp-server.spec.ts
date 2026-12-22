@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -57,11 +58,11 @@ describe("XSwitch MCP server", () => {
         version: mcpPackage.version,
       });
 
-      await waitForSocket(socketPath);
       const earlyResponsePromise = client.callTool({
         name: "get_xswitch_state",
         arguments: {},
       });
+      await waitForSocket(socketPath);
       await new Promise((resolve) => setTimeout(resolve, 100));
       const extension = net.createConnection(socketPath);
       cleanup.push(() => {
@@ -168,7 +169,7 @@ describe("XSwitch MCP server", () => {
   }
 
   /** 模拟扩展：握手后把每个请求的方法名回传；通道断开就重连，与 native host 一致 */
-  function startExtension(socketPath: string) {
+  function startExtension(socketPath: string, responseDelay = 0) {
     let stopped = false;
     let connections = 0;
     let socket: net.Socket;
@@ -182,9 +183,13 @@ describe("XSwitch MCP server", () => {
       });
       socket.on("data", (chunk) => {
         for (const message of decoder.push(chunk)) {
-          socket.write(
-            encodeJsonLine({ type: "response", id: message.id, result: message.method })
-          );
+          const target = socket;
+          setTimeout(() => {
+            if (target.destroyed) return;
+            target.write(
+              encodeJsonLine({ type: "response", id: message.id, result: message.method })
+            );
+          }, responseDelay);
         }
       });
       socket.on("error", () => undefined);
@@ -198,42 +203,117 @@ describe("XSwitch MCP server", () => {
     return { connections: () => connections };
   }
 
-  it("a second session neither disturbs the first nor stays broken after it ends", async () => {
-    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "xswitch-mcp-test-"));
-    const socketPath = path.join(tempDirectory, "bridge.sock");
-    cleanup.push(() => fs.rmSync(tempDirectory, { recursive: true, force: true }));
-    const callState = (client: Client) =>
-      client.callTool({ name: "get_xswitch_state", arguments: {} });
+  function createSocketPath() {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "xswitch-mcp-test-"));
+    cleanup.push(() => fs.rmSync(directory, { recursive: true, force: true }));
+    return path.join(directory, "bridge.sock");
+  }
 
+  async function expectCallWorks(client: Client) {
+    const response = await client.callTool({ name: "get_xswitch_state", arguments: {} });
+    expect(response.isError, JSON.stringify(response.content)).not.toBe(true);
+    expect(JSON.stringify(response.content)).toContain("get_state");
+  }
+
+  it("an idle session does not hold the bridge, so sessions take turns", async () => {
+    const socketPath = createSocketPath();
     const first = await startClient(socketPath);
-    await waitForSocket(socketPath);
-    const extension = startExtension(socketPath);
-    expect((await callState(first)).isError).not.toBe(true);
-
     const second = await startClient(socketPath);
-    const busy = await callState(second);
-    expect(busy.isError).toBe(true);
-    expect(JSON.stringify(busy.content)).toContain("already running");
+    await first.listTools();
+    await second.listTools();
+    // 只启动、不调用的会话不占用通道
+    expect(fs.existsSync(socketPath)).toBe(false);
 
-    // 第二个会话探测过通道之后，第一个会话的扩展连接没有被顶掉
-    expect((await callState(first)).isError).not.toBe(true);
-    expect(extension.connections()).toBe(1);
-
-    await first.close();
-    const recovered = await callState(second);
-    expect(recovered.isError).not.toBe(true);
-    expect(JSON.stringify(recovered.content)).toContain("get_state");
+    startExtension(socketPath);
+    await expectCallWorks(first);
+    await expectCallWorks(second);
+    await expectCallWorks(first);
   }, 15_000);
 
-  it("sessions starting at the same moment all stay available", async () => {
-    const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "xswitch-mcp-test-"));
-    const socketPath = path.join(tempDirectory, "bridge.sock");
-    cleanup.push(() => fs.rmSync(tempDirectory, { recursive: true, force: true }));
-    const clients = await Promise.all(
-      Array.from({ length: 6 }, () => startClient(socketPath))
+  it("consecutive calls reuse the connection, which is released once idle", async () => {
+    const socketPath = createSocketPath();
+    const client = await startClient(socketPath);
+    const extension = startExtension(socketPath);
+    await expectCallWorks(client);
+    await expectCallWorks(client);
+    expect(extension.connections()).toBe(1);
+
+    // 没有别的会话在等，也会在闲置后让出，不留下 socket 文件
+    await new Promise((resolve) => setTimeout(resolve, 5_500));
+    expect(fs.readdirSync(path.dirname(socketPath))).toEqual([]);
+    await expectCallWorks(client);
+  }, 15_000);
+
+  it("a waiting session does not interrupt a call in progress", async () => {
+    const socketPath = createSocketPath();
+    const clients = await Promise.all([1, 2, 3].map(() => startClient(socketPath)));
+    startExtension(socketPath, 600);
+    await Promise.all(
+      clients.flatMap((client) => [expectCallWorks(client), expectCallWorks(client)])
     );
-    for (const client of clients) {
-      expect((await client.listTools()).tools.length).toBeGreaterThan(0);
-    }
+  }, 15_000);
+
+  it.each([0, 150])(
+    "a session calling back to back (every %i ms) does not starve others",
+    async (interval) => {
+      const socketPath = createSocketPath();
+      const busy = await startClient(socketPath);
+      const waiting = await startClient(socketPath);
+      startExtension(socketPath, 200);
+      await expectCallWorks(busy);
+      let stop = false;
+      const calls: Promise<void>[] = [];
+      // interval 为 0 时一个接一个，否则首尾重叠，占用方始终有调用在进行
+      const loop = (async () => {
+        while (!stop) {
+          const call = expectCallWorks(busy);
+          calls.push(call);
+          await (interval ? new Promise((r) => setTimeout(r, interval)) : call);
+        }
+      })();
+      const startedAt = Date.now();
+      await expectCallWorks(waiting);
+      expect(Date.now() - startedAt).toBeLessThan(3_000);
+      stop = true;
+      await loop;
+      await Promise.all(calls);
+    },
+    15_000
+  );
+
+  it("does not keep probing an older server that never answers", async () => {
+    const socketPath = createSocketPath();
+    // 0.4.0 每收到一个新连接就断开扩展，反复探测会让那个会话一直失败
+    let probes = 0;
+    const older = net.createServer((socket) => {
+      probes += 1;
+      socket.resume();
+      socket.on("error", () => undefined);
+    });
+    await new Promise<void>((resolve) => older.listen(socketPath, resolve));
+    const client = await startClient(socketPath);
+    const call = expectCallWorks(client);
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    expect(probes).toBe(1);
+    await new Promise((resolve) => older.close(resolve));
+    startExtension(socketPath);
+    await call;
+  }, 15_000);
+
+  it("takes over the socket file left by a killed session", async () => {
+    const socketPath = createSocketPath();
+    const holder = spawnSync(
+      process.execPath,
+      [
+        "-e",
+        `require("net").createServer().listen(${JSON.stringify(socketPath)}, () => process.kill(process.pid, "SIGKILL"))`,
+      ]
+    );
+    expect(holder.signal).toBe("SIGKILL");
+    expect(fs.existsSync(socketPath)).toBe(true);
+
+    const clients = await Promise.all([1, 2, 3].map(() => startClient(socketPath)));
+    startExtension(socketPath);
+    await Promise.all(clients.map(expectCallWorks));
   }, 15_000);
 });

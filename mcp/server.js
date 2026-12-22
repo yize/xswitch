@@ -2,6 +2,7 @@
 
 import fs from "node:fs";
 import net from "node:net";
+import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -30,25 +31,74 @@ import packageJson from "./package.json" with { type: "json" };
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const CONNECTION_TIMEOUT_MS = 5_000;
+/** 没有调用多久后让出通道。连续调用时不用每次重连，又不会长时间挡着别的会话 */
+const IDLE_RELEASE_MS = 5_000;
+/** 别的会话正在调用时最多等多久 */
+const BUSY_WAIT_MS = 15_000;
+const BUSY_RETRY_MS = 200;
+/** 让给别的会话之后，自己至少隔这么久再抢，保证对方能接上 */
+const YIELD_MS = 500;
+/** 敲门后等占用方回应多久；旧版本不会回应 */
+const KNOCK_REPLY_MS = 100;
+/** 占用方是旧版本时隔多久再敲一次门。0.4.0 每被连一下都会断开它的扩展连接，不能频繁敲 */
+const KNOCK_AGAIN_MS = 8_000;
 const socketPath = getSocketPath();
 
 /** 另一个 AI 会话的 MCP 服务正占用着通道 */
 class BridgeBusyError extends Error {
   constructor() {
     super(
-      "Another XSwitch MCP server is already running (another AI session is connected). XSwitch supports one MCP session at a time: close that session or stop its xswitch MCP server, then call this tool again."
+      "Another AI session is using XSwitch and did not release it in time. Sessions take turns automatically, so make sure Chrome is running and call this tool again in a moment. If it keeps failing, that session probably runs xswitch-mcp 0.5.0 or older, which holds the connection until it exits: close that session."
     );
   }
 }
 
+/**
+ * 正式路径上 socket 文件的身份，不存在时为 null。
+ * inode 号删除后可能马上被复用，所以加上创建时写入的修改时间。
+ */
+function socketFileIdentity() {
+  try {
+    const stat = fs.statSync(socketPath, { throwIfNoEntry: false });
+    return stat ? `${stat.ino}:${stat.mtimeMs}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** @param {number} ms */
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+class BridgeStoppedError extends Error {
+  constructor() {
+    super("XSwitch MCP server stopped");
+  }
+}
+
+/**
+ * 与扩展之间的本机通道。同一时间只有一个会话能占用，所以只在有调用时占用：
+ * 调用结束后闲置一会儿就让出，有别的会话在等则立即让出。
+ */
 class ExtensionBridge {
   /** @type {net.Server | null} */
   server = null;
-  /** @type {number | null} 自己创建的 socket 文件的 inode，用来判断它是否还是自己的 */
-  socketInode = null;
+  /** @type {string | null} 自己创建的 socket 文件的身份，用来判断它是否还是自己的 */
+  socketIdentity = null;
   /** @type {Promise<void> | null} */
   listening = null;
   closed = false;
+  /** 已占到通道、正在进行的调用数，大于 0 时不能让出 */
+  activeCalls = 0;
+  /** 占用期间有别的会话来敲过门，在等着用 */
+  wanted = false;
+  /** 上次让给别的会话的时间 */
+  yieldedAt = 0;
+  /** @type {Array<() => void>} 等本会话让出通道后再重新排队的调用 */
+  releaseWaiters = [];
+  /** @type {NodeJS.Timeout | undefined} */
+  idleTimer = undefined;
   /** @type {Set<net.Socket>} 所有已接入的连接，包括还没握手的 */
   sockets = new Set();
   /** @type {net.Socket | null} */
@@ -61,99 +111,203 @@ class ExtensionBridge {
   connectionWaiters = new Set();
 
   /**
-   * 占用本机通道。已占用时直接返回；失败后可再次调用重试。
+   * 占到通道并登记一次调用；别的会话在用就等它让出。
    * @returns {Promise<void>}
    */
-  listen() {
-    if (this.#ownsSocket()) return Promise.resolve();
-    if (!this.listening) {
-      this.listening = this.#listen().finally(() => {
-        this.listening = null;
-      });
+  async #enter() {
+    for (;;) {
+      if (this.closed) throw new BridgeStoppedError();
+      if (this.server && this.wanted && this.activeCalls > 0) {
+        // 别的会话在等：新调用不再搭这一轮，否则调用首尾重叠时永远轮不到对方
+        await /** @type {Promise<void>} */ (
+          new Promise((resolve) => this.releaseWaiters.push(resolve))
+        );
+      } else if (this.#canUse()) {
+        this.activeCalls += 1;
+        clearTimeout(this.idleTimer);
+        return;
+      } else {
+        this.listening ??= this.#listenWhenFree().finally(() => {
+          this.listening = null;
+        });
+        await this.listening;
+      }
     }
-    return this.listening;
   }
 
-  /** 几个会话同时启动时，socket 文件可能被后来者当成残留清理掉并换成它自己的 */
+  /** socket 文件可能被用户删掉；还有请求在等扩展回应时继续用现有连接，不打断它 */
+  #canUse() {
+    return Boolean(
+      this.server?.listening && (this.#ownsSocket() || this.pending.size > 0)
+    );
+  }
+
   #ownsSocket() {
     if (!this.server?.listening) return false;
     if (process.platform === "win32") return true;
-    const stat = fs.statSync(socketPath, { throwIfNoEntry: false });
-    return stat !== undefined && stat.ino === this.socketInode;
+    return (
+      this.socketIdentity !== null && socketFileIdentity() === this.socketIdentity
+    );
   }
 
+  async #listenWhenFree() {
+    const deadline = Date.now() + BUSY_WAIT_MS;
+    const yielding = this.yieldedAt + YIELD_MS - Date.now();
+    if (yielding > 0) await sleep(yielding);
+    /** @type {string | null} 已确认是旧版本的占用方，不会通知我们，只能看文件有没有变 */
+    let silentOwner = null;
+    let knockAgainAt = 0;
+    for (;;) {
+      if (this.closed) throw new BridgeStoppedError();
+      try {
+        await this.#listen();
+        return;
+      } catch (error) {
+        if (!(error instanceof BridgeBusyError) || Date.now() >= deadline) {
+          throw error;
+        }
+      }
+      const owner = process.platform === "win32" ? "pipe" : socketFileIdentity();
+      if (owner === null) continue;
+      if (owner !== silentOwner || Date.now() >= knockAgainAt) {
+        const outcome = await this.#knock(deadline);
+        if (outcome === "released") continue;
+        if (outcome === "stale") {
+          // 异常退出的会话留下的文件。敲门期间可能已换成别的会话的，不能误删
+          if (socketFileIdentity() === owner) fs.rmSync(socketPath, { force: true });
+          continue;
+        }
+        silentOwner = owner;
+        knockAgainAt = Date.now() + KNOCK_AGAIN_MS;
+      }
+      await sleep(BUSY_RETRY_MS);
+    }
+  }
+
+  /**
+   * 告诉占用方有人在等，并保持连接直到它让出或退出（两种情况连接都会断开）。
+   * @param {number} deadline
+   * @returns {Promise<"released" | "stale" | "silent">} silent 表示对方没有回应，是旧版本
+   */
+  #knock(deadline) {
+    return new Promise((resolve) => {
+      const socket = net.createConnection(socketPath);
+      const decoder = new JsonLineDecoder();
+      let queued = false;
+      /** @param {"released" | "stale" | "silent"} outcome */
+      const finish = (outcome) => {
+        clearTimeout(timer);
+        socket.destroy();
+        resolve(outcome);
+      };
+      let timer = setTimeout(() => finish("silent"), KNOCK_REPLY_MS);
+      socket.on("connect", () => socket.write(encodeJsonLine({ type: "waiting" })));
+      socket.on("data", (chunk) => {
+        try {
+          if (queued || !decoder.push(chunk).some((m) => m?.type === "queued")) return;
+        } catch {
+          return;
+        }
+        queued = true;
+        clearTimeout(timer);
+        timer = setTimeout(
+          () => finish("released"),
+          Math.max(0, deadline - Date.now())
+        );
+      });
+      socket.on("error", (/** @type {NodeJS.ErrnoException} */ error) => {
+        const stale = error.code === "ECONNREFUSED" || error.code === "ENOTSOCK";
+        finish(stale ? "stale" : queued || error.code === "ENOENT" ? "released" : "silent");
+      });
+      socket.on("close", () => finish(queued ? "released" : "silent"));
+    });
+  }
+
+  /** 没有调用在进行时让出通道：有别的会话在等就立即让，否则闲置一会儿再让 */
+  #releaseWhenIdle() {
+    clearTimeout(this.idleTimer);
+    if (this.activeCalls > 0 || !this.server) return;
+    if (this.wanted) {
+      this.yieldedAt = Date.now();
+      void this.#closeServer();
+      return;
+    }
+    this.idleTimer = setTimeout(() => void this.#closeServer(), IDLE_RELEASE_MS);
+  }
+
+  /** 让出通道的动作在第一个 await 之前同步完成，之后可以马上重新占用 */
   async #closeServer() {
+    clearTimeout(this.idleTimer);
     const server = this.server;
+    if (process.platform !== "win32" && this.#ownsSocket()) {
+      try {
+        fs.rmSync(socketPath, { force: true });
+      } catch (error) {
+        // 删不掉也不影响：之后会被当成残留文件清理。不能因此让整个进程退出
+        process.stderr.write(`[xswitch-mcp] Cannot remove socket file: ${error}\n`);
+      }
+    }
     this.server = null;
-    this.socketInode = null;
+    this.socketIdentity = null;
+    this.wanted = false;
     for (const socket of this.sockets) socket.destroy();
+    for (const resolve of this.releaseWaiters.splice(0)) resolve();
     if (server) await new Promise((resolve) => server.close(resolve));
   }
 
   async #listen() {
-    if (process.platform !== "win32") {
+    // 自己之前的监听已经失效（socket 文件不在了），先关掉
+    await this.#closeServer();
+    if (process.platform === "win32") {
+      this.server = await this.#createServer(socketPath);
+    } else {
       fs.mkdirSync(SOCKET_DIRECTORY, { recursive: true, mode: 0o700 });
       fs.chmodSync(SOCKET_DIRECTORY, 0o700);
-      await this.#removeStaleSocket();
-    }
-    // 走到这里说明没有别的会话在用；自己之前那个已经失效的监听要先关掉
-    await this.#closeServer();
-
-    const server = net.createServer((socket) => this.#accept(socket));
-    await /** @type {Promise<void>} */ (
-      new Promise((resolve, reject) => {
-        server.once("error", (/** @type {NodeJS.ErrnoException} */ error) => {
-          // 两个会话同时启动时，探测都显示空闲，晚一步的会在这里才发现被占用
-          // （macOS 上两边同时创建文件时报的是 EEXIST）
-          const busy = error.code === "EADDRINUSE" || error.code === "EEXIST";
-          reject(busy ? new BridgeBusyError() : error);
-        });
-        server.listen(socketPath, () => {
-          server.removeAllListeners("error");
-          resolve();
-        });
-      })
-    );
-    this.server = server;
-    if (process.platform !== "win32") {
-      const stat = fs.statSync(socketPath, { throwIfNoEntry: false });
-      if (!stat) throw new BridgeBusyError();
-      this.socketInode = stat.ino;
+      // 先在自己的临时文件上监听，再用硬链接挂到正式路径：正式路径一出现就能连上，
+      // 已被占用时 link 会失败。直接监听正式路径的话，关闭时 Node 会按路径删文件，
+      // 可能删掉刚接手的会话的文件
+      // 名字要短：macOS 上 socket 路径最长约 103 字节
+      const ownPath = path.join(
+        path.dirname(socketPath),
+        `.x${process.pid.toString(36)}`
+      );
+      fs.rmSync(ownPath, { force: true });
+      const server = await this.#createServer(ownPath);
       try {
-        fs.chmodSync(socketPath, 0o600);
+        fs.chmodSync(ownPath, 0o600);
+        fs.linkSync(ownPath, socketPath);
+        this.server = server;
+        this.socketIdentity = socketFileIdentity();
       } catch (error) {
-        // 刚建好就被同时启动的会话清理掉了
-        if (this.#ownsSocket()) throw error;
-        throw new BridgeBusyError();
+        server.close();
+        const { code } = /** @type {NodeJS.ErrnoException} */ (error);
+        throw code === "EEXIST" ? new BridgeBusyError() : error;
+      } finally {
+        fs.rmSync(ownPath, { force: true });
       }
     }
     // 占用期间服务已被要求退出
-    if (this.closed) await this.close();
+    if (this.closed) {
+      await this.#closeServer();
+      throw new BridgeStoppedError();
+    }
   }
 
-  async #removeStaleSocket() {
-    if (!fs.existsSync(socketPath)) return;
-    const active = await new Promise((resolve) => {
-      const probe = net.createConnection(socketPath);
-      const timer = setTimeout(() => {
-        probe.destroy();
-        resolve(false);
-      }, 300);
-      probe.once("connect", () => {
-        clearTimeout(timer);
-        probe.destroy();
-        resolve(true);
+  /**
+   * @param {string} listenPath
+   * @returns {Promise<net.Server>}
+   */
+  #createServer(listenPath) {
+    const server = net.createServer((socket) => this.#accept(socket));
+    return new Promise((resolve, reject) => {
+      server.once("error", (/** @type {NodeJS.ErrnoException} */ error) => {
+        reject(error.code === "EADDRINUSE" ? new BridgeBusyError() : error);
       });
-      probe.once("error", () => {
-        clearTimeout(timer);
-        resolve(false);
+      server.listen(listenPath, () => {
+        server.removeAllListeners("error");
+        resolve(server);
       });
     });
-    if (active) {
-      throw new BridgeBusyError();
-    }
-    // 可能已被同时启动的另一个会话清理掉
-    fs.rmSync(socketPath, { force: true });
   }
 
   /** @param {net.Socket} socket */
@@ -188,7 +342,7 @@ class ExtensionBridge {
    */
   #handleMessage(socket, message) {
     if (message?.type === "hello") {
-      // 握手之后才算扩展连接：别的会话启动时会连一下来探测通道是否被占用，
+      // 握手之后才算扩展连接：别的会话会连一下来探测通道是否被占用，
       // 不能让这种连接顶掉正在工作的扩展
       if (this.socket !== socket) {
         const previous = this.socket;
@@ -200,6 +354,13 @@ class ExtensionBridge {
       }
       this.extensionVersion = message.extension_version || "unknown";
       this.#resolveConnectionWaiters();
+      return;
+    }
+    if (message?.type === "waiting") {
+      // 别的会话在等。回应之后它会保持连接，让出通道时连接断开就是通知
+      this.wanted = true;
+      socket.write(encodeJsonLine({ type: "queued" }));
+      this.#releaseWhenIdle();
       return;
     }
     if (this.socket !== socket) return;
@@ -265,8 +426,21 @@ class ExtensionBridge {
    * @returns {Promise<unknown>}
    */
   async call(method, params = {}) {
-    // 启动时通道被别的会话占着的话，等那个会话退出后这里就能接上
-    await this.listen();
+    await this.#enter();
+    try {
+      return await this.#request(method, params);
+    } finally {
+      this.activeCalls -= 1;
+      this.#releaseWhenIdle();
+    }
+  }
+
+  /**
+   * @param {string} method
+   * @param {unknown} params
+   * @returns {Promise<unknown>}
+   */
+  async #request(method, params) {
     const socket = await this.#waitForConnection();
     if (socket.destroyed) throw new Error("XSwitch extension disconnected");
     const id = randomUUID();
@@ -289,10 +463,8 @@ class ExtensionBridge {
 
   async close() {
     this.closed = true;
-    this.#rejectPending(new Error("XSwitch MCP server stopped"));
-    this.#rejectConnectionWaiters(new Error("XSwitch MCP server stopped"));
-    // 关闭监听时会一并清理它自己的 socket 文件；通道被另一个会话占用时
-    // server 为空，不会碰到那个会话的文件
+    this.#rejectPending(new BridgeStoppedError());
+    this.#rejectConnectionWaiters(new BridgeStoppedError());
     await this.#closeServer();
   }
 }
@@ -554,14 +726,7 @@ process.on("SIGTERM", () => void shutdown().finally(() => process.exit(0)));
 process.stdin.on("end", () => void shutdown().finally(() => process.exit(0)));
 
 try {
-  try {
-    await bridge.listen();
-  } catch (error) {
-    if (!(error instanceof BridgeBusyError)) throw error;
-    // 不退出：客户端一般不会重连启动失败的 MCP 服务，退出就等于这个会话一直用不了。
-    // 先正常提供工具，调用时再重试；仍被占用就把原因返回给 AI。
-    process.stderr.write(`[xswitch-mcp] ${error.message}\n`);
-  }
+  // 启动时不占用通道：MCP 常配置在全局，每个会话都会启动一份，但多数用不到 XSwitch
   await mcp.connect(new StdioServerTransport());
 } catch (error) {
   process.stderr.write(

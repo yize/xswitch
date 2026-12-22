@@ -183,7 +183,7 @@ MCP is enabled by default and can be disconnected from the settings page at any 
 
 Write responses include `rule_status`: whether the browser actually accepted the rules, how many are active, and which rules were skipped and why (for example an unsupported regex). If the browser rejects the whole rule set, the write is rolled back and an error is returned.
 
-Only one AI session can be connected to XSwitch at a time. A second session's MCP server still starts, but its tool calls report that another session is connected; close the first session (or stop its xswitch MCP server) and call the tool again, no reconnect needed.
+Several AI sessions can stay open and take turns using XSwitch automatically: a session holds the connection only while it is calling a tool, hands it over to a waiting session as soon as the call ends, and releases it after 5 idle seconds. If calls keep reporting that another session is using XSwitch, that session still runs bridge 0.5.0 or older, which holds the connection until the session closes; upgrade, then reopen that session.
 
 Every MCP write saves a complete snapshot in the extension before changing data. Failed writes or validation are rolled back automatically, while the 10 most recent successful snapshots are retained. Backup contents are never returned by the listing tool or sent off the local machine.
 
